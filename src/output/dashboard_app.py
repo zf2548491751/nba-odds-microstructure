@@ -28,6 +28,7 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from scripts.run_live_scanner import filter_latest_poll_online_quotes
 from src.input.cleaner import sanitize_snapshots
 from src.input.db_manager import (
     DEFAULT_DB_PATH,
@@ -403,7 +404,9 @@ def _evaluate_upcoming_candidates(
         if g is None or g.empty:
             continue
 
-        df_sharp = g[g["book_tier"] == "sharp"]
+        # Live-Batch Anti-Dead-Quote Lock: ONLY quotes present in the latest valid poll batch
+        latest_books = filter_latest_poll_online_quotes(g, tolerance_sec=120.0)
+        df_sharp = latest_books[latest_books["book_tier"] == "sharp"]
         if df_sharp.empty:
             continue
         pin = df_sharp[df_sharp["bookmaker"] == "pinnacle"]
@@ -418,8 +421,7 @@ def _evaluate_upcoming_candidates(
         p_home = float(pred["p_final"])
         p_away = 1.0 - p_home
 
-        # Find best available quote across soft/target books (fallback to sharp if no soft yet)
-        latest_books = g.sort_values("last_seen_utc").drop_duplicates(subset=["bookmaker"], keep="last")
+        # Find best available quote across ONLINE soft/target books (fallback to sharp if none online)
         soft_books = latest_books[latest_books["book_tier"].isin(["soft", "target"])]
         pool = soft_books if not soft_books.empty else latest_books
 

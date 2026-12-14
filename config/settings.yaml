@@ -39,10 +39,10 @@ polling_tiers_minutes:            # Based on min(mins_to_tipoff) among active up
 channel_execution:
   mode: "low_vig_ev"              # Enum: "low_vig_ev" | "high_vig_sniper"
   low_vig_params:
-    min_ev: 0.020
-    max_ev_dirty_guard: 0.15
-    max_odds: 3.00                # Testing phase: tightened from 4.50 to 3.00 to avoid high-variance longshots
-    min_soft_deviating: 2
+    min_ev: 0.030                 # Rule C: >= +3.0% EV (2%-3% band had negative CLV in 957-game audit)
+    max_ev_dirty_guard: 0.12      # Tightened dirty-quote guard from 15% to 12%
+    max_odds: 3.00                # Focus on <= 3.00 odds to avoid high-variance longshots
+    min_soft_deviating: 1         # Single lagging soft book (Bet365/Unibet) vs Pinnacle
   high_vig_params:
     shield_gap_logit: 0.12
     sniper_sharp_dp: 0.06

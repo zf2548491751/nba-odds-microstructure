@@ -62,19 +62,44 @@ logging.basicConfig(
 logger = logging.getLogger("run_live_scanner")
 
 
-def _count_soft_deviating(
+def filter_latest_poll_online_quotes(
     df_h2h: pd.DataFrame,
+    tolerance_sec: float = 120.0,
+) -> pd.DataFrame:
+    """
+    Live-Batch Anti-Dead-Quote Lock:
+    Returns ONLY bookmaker quotes that appeared alive in the match's MOST RECENT valid
+    API polling batch (last_seen_utc >= latest_poll_ts - tolerance_sec).
+    Prevents vanished/suspended soft books' stale historical quotes from triggering signals.
+    """
+    if df_h2h.empty:
+        return df_h2h.copy()
+    work = df_h2h.copy()
+    if "last_seen_utc" in work.columns:
+        ts_col = pd.to_datetime(work["last_seen_utc"], utc=True).fillna(
+            pd.to_datetime(work["captured_utc"], utc=True)
+        )
+    else:
+        ts_col = pd.to_datetime(work["captured_utc"], utc=True)
+    work["_live_ts"] = ts_col
+    latest_poll_ts = work["_live_ts"].max()
+    online = work[work["_live_ts"] >= (latest_poll_ts - pd.Timedelta(seconds=tolerance_sec))].copy()
+    online = online.sort_values("_live_ts").drop_duplicates(subset=["bookmaker"], keep="last")
+    return online.drop(columns=["_live_ts"])
+
+
+def _count_soft_deviating(
+    online_h2h: pd.DataFrame,
     p_sharp_home: float,
     side: str,
     min_ev: float,
 ) -> int:
-    """Count distinct active soft bookmakers offering EV >= min_ev on `side` vs sharp prob."""
-    soft_df = df_h2h[df_h2h["book_tier"] == "soft"]
+    """Count distinct ONLINE soft bookmakers offering EV >= min_ev on `side` vs sharp prob."""
+    soft_df = online_h2h[online_h2h["book_tier"] == "soft"]
     if soft_df.empty:
         return 0
-    latest = soft_df.sort_values("captured_utc").drop_duplicates(subset=["bookmaker"], keep="last")
     cnt = 0
-    for _, r in latest.iterrows():
+    for _, r in soft_df.iterrows():
         odds = float(r["odds_home"]) if side == "home" else float(r["odds_away"])
         p_side = p_sharp_home if side == "home" else (1.0 - p_sharp_home)
         if p_side * odds - 1.0 >= min_ev:
@@ -144,16 +169,13 @@ def scan_once(
             if df_h2h.empty:
                 continue
 
-            df_sharp = df_h2h[df_h2h["book_tier"] == "sharp"]
+            # Live-Batch Anti-Dead-Quote Lock: ONLY quotes present in the latest valid poll batch
+            online_h2h = filter_latest_poll_online_quotes(df_h2h, tolerance_sec=120.0)
+            df_sharp = online_h2h[online_h2h["book_tier"] == "sharp"]
             if df_sharp.empty:
                 continue
             pin = df_sharp[df_sharp["bookmaker"] == "pinnacle"]
             sharp_row = (pin if not pin.empty else df_sharp).iloc[-1]
-
-            # Find target execution book quote (falls back to sharp_row if target is pinnacle)
-            df_tgt = df_h2h[df_h2h["bookmaker"].isin(target_books)]
-            tgt_row = df_tgt.iloc[-1] if not df_tgt.empty else sharp_row
-            tgt_book = str(tgt_row["bookmaker"])
 
             pred = adapter.predict_home_prob(
                 snaps_clean,
@@ -166,14 +188,21 @@ def scan_once(
             p_home = float(pred["p_final"])
             p_sharp_home = float(pred["p_sharp"])
 
-            # Evaluate both sides and pick the higher-EV side
-            sides = [
-                ("home", p_home, p_sharp_home, float(tgt_row["odds_home"])),
-                ("away", 1.0 - p_home, 1.0 - p_sharp_home, float(tgt_row["odds_away"])),
-            ]
-            best_side, best_p, best_p_sharp, best_odds = max(sides, key=lambda x: x[1] * x[3] - 1.0)
+            # Pick best available quote among ONLINE soft/target books (fallback to sharp if none online)
+            online_exec = online_h2h[online_h2h["book_tier"].isin(["soft", "target"])]
+            pool = online_exec if not online_exec.empty else online_h2h
+            best_h_row = pool.loc[pool["odds_home"].idxmax()]
+            best_a_row = pool.loc[pool["odds_away"].idxmax()]
 
-            soft_dev = _count_soft_deviating(df_h2h, p_sharp_home, best_side, min_ev=min_ev)
+            sides = [
+                ("home", p_home, p_sharp_home, float(best_h_row["odds_home"]), str(best_h_row["bookmaker"])),
+                ("away", 1.0 - p_home, 1.0 - p_sharp_home, float(best_a_row["odds_away"]), str(best_a_row["bookmaker"])),
+            ]
+            best_side, best_p, best_p_sharp, best_odds, tgt_book = max(
+                sides, key=lambda x: x[1] * x[3] - 1.0
+            )
+
+            soft_dev = _count_soft_deviating(online_h2h, p_sharp_home, best_side, min_ev=min_ev)
             dec = decide_signal(
                 p_model=best_p,
                 p_sharp=best_p_sharp,

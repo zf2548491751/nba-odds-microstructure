@@ -18,9 +18,11 @@ data/*.db
 data/*.db-wal
 data/*.db-shm
 data/*.db.bak*
+data/.sync_stage/
 data/backtest_report.json
 data/kaggle_backtest_report.json
 data/oddspapi_backtest_report.json
+data/edge_landscape_report.json
 
 # Large raw datasets, caches, reference clones, and trained binary models
 data/raw/

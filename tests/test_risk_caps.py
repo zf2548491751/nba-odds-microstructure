@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from scripts.run_live_scanner import filter_latest_poll_online_quotes
 from src.input.db_manager import get_connection, init_db, insert_odds_snapshots, load_settings, upsert_match
 from src.input.devig import devig_two_way
 from src.output.decision_engine import decide_signal
@@ -49,10 +50,10 @@ def test_launch_safety_locks_in_settings_yaml() -> None:
     cfg = _cfg()
     assert cfg["channel_execution"]["mode"] == "low_vig_ev"
     lv = cfg["channel_execution"]["low_vig_params"]
-    assert lv["min_ev"] == pytest.approx(0.020)
-    assert lv["max_ev_dirty_guard"] == pytest.approx(0.15)
+    assert lv["min_ev"] == pytest.approx(0.030)
+    assert lv["max_ev_dirty_guard"] == pytest.approx(0.12)
     assert lv["max_odds"] == pytest.approx(3.00)
-    assert lv["min_soft_deviating"] == 2
+    assert lv["min_soft_deviating"] == 1
 
     rc = cfg["risk_controls"]
     assert rc["kelly_fraction"] == pytest.approx(0.125)
@@ -90,11 +91,11 @@ def test_pricing_adapter_booster_none_graceful_fallback() -> None:
 def test_kelly_bounds_single_and_daily_caps() -> None:
     cfg = _cfg()
 
-    # High valid EV (~14%, under 15% dirty guard) at low odds -> raw 1/8 Kelly > 1.5%, MUST cap at 1.5%
+    # High valid EV (~11%, under 12% dirty guard) at low odds -> raw 1/8 Kelly > 1.5%, MUST cap at 1.5%
     dec_single = decide_signal(
-        p_model=0.76,
+        p_model=0.74,
         p_sharp=0.72,
-        odds_target=1.50,  # EV = 0.76*1.50 - 1 = 0.14
+        odds_target=1.50,  # EV = 0.74*1.50 - 1 = 0.11
         bankroll=10000.0,
         daily_used_pct=0.0,
         rolling_dd=0.0,
@@ -108,7 +109,7 @@ def test_kelly_bounds_single_and_daily_caps() -> None:
 
     # Near daily 8.0% cap (already used 7.5%) -> remaining cap is 0.5%
     dec_near_daily = decide_signal(
-        p_model=0.76,
+        p_model=0.74,
         p_sharp=0.72,
         odds_target=1.50,
         bankroll=10000.0,
@@ -167,8 +168,22 @@ def test_dirty_ev_guard_and_max_odds_and_min_soft_deviating() -> None:
     )
     assert dec_longshot["action"] == "NO_BET"
 
-    # Insufficient soft deviating count (< 2) -> NO_BET
-    dec_soft = decide_signal(
+    # Insufficient soft deviating count (0 < min_soft_deviating=1) -> NO_BET
+    dec_soft_0 = decide_signal(
+        p_model=0.55,
+        p_sharp=0.53,
+        odds_target=1.95,  # EV = +7.25%
+        bankroll=10000.0,
+        daily_used_pct=0.0,
+        rolling_dd=0.0,
+        rolling_100_clv=0.01,
+        cfg=cfg,
+        micro_diag={"soft_deviating_count": 0},
+    )
+    assert dec_soft_0["action"] == "NO_BET"
+
+    # Rule C: single lagging soft book (soft_deviating_count == 1) with EV >= 3% -> TRIGGER_BET
+    dec_soft_1 = decide_signal(
         p_model=0.55,
         p_sharp=0.53,
         odds_target=1.95,  # EV = +7.25%
@@ -179,7 +194,53 @@ def test_dirty_ev_guard_and_max_odds_and_min_soft_deviating() -> None:
         cfg=cfg,
         micro_diag={"soft_deviating_count": 1},
     )
-    assert dec_soft["action"] == "NO_BET"
+    assert dec_soft_1["action"] == "TRIGGER_BET"
+
+
+def test_live_batch_anti_dead_quote_lock() -> None:
+    """
+    A vanished/suspended soft book from an earlier poll batch MUST be excluded by
+    filter_latest_poll_online_quotes() so stale dead quotes NEVER trigger a green card.
+    """
+    df_h2h = pd.DataFrame(
+        [
+            # Earlier poll at 20:00: bet365 had a juicy 2.30 quote, then vanished in 20:20 poll!
+            {
+                "match_id": "m_dead",
+                "bookmaker": "bet365",
+                "book_tier": "soft",
+                "market_type": "h2h",
+                "captured_utc": "2026-12-14T20:00:00Z",
+                "last_seen_utc": "2026-12-14T20:00:00Z",
+                "odds_home": 2.30,
+                "odds_away": 1.70,
+            },
+            # Latest poll at 20:20: only pinnacle and unibet are online
+            {
+                "match_id": "m_dead",
+                "bookmaker": "pinnacle",
+                "book_tier": "sharp",
+                "market_type": "h2h",
+                "captured_utc": "2026-12-14T20:00:00Z",
+                "last_seen_utc": "2026-12-14T20:20:00Z",
+                "odds_home": 1.95,
+                "odds_away": 1.95,
+            },
+            {
+                "match_id": "m_dead",
+                "bookmaker": "unibet",
+                "book_tier": "soft",
+                "market_type": "h2h",
+                "captured_utc": "2026-12-14T20:20:00Z",
+                "last_seen_utc": "2026-12-14T20:20:00Z",
+                "odds_home": 1.92,
+                "odds_away": 1.92,
+            },
+        ]
+    )
+    online = filter_latest_poll_online_quotes(df_h2h, tolerance_sec=120.0)
+    assert set(online["bookmaker"].tolist()) == {"pinnacle", "unibet"}
+    assert "bet365" not in set(online["bookmaker"].tolist())
 
 
 # ---------------------------------------------------------------------------
