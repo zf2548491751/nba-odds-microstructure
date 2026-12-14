@@ -24,7 +24,11 @@ from src.input.db_manager import (
     upsert_match,
 )
 from src.input.odds_collector import to_utc_iso
-from src.output.daily_digest import build_daily_digest, maybe_send_daily_digest
+from src.output.daily_digest import (
+    build_daily_digest,
+    compute_collector_health_24h,
+    maybe_send_daily_digest,
+)
 from src.output.ledger_and_risk import (
     get_daily_exposure_pct,
     get_rolling_clv,
@@ -32,7 +36,9 @@ from src.output.ledger_and_risk import (
 )
 from src.output.shadow_ledger import (
     export_daily_review_csv,
+    record_collector_run,
     record_shadow_tiers_for_match,
+    set_kv_state,
     settle_shadow_ledger,
 )
 
@@ -264,3 +270,162 @@ def test_mode2_realtime_push_only_green_within_5_to_180_min(
         assert not any(mid == "m_early" for mid, _ in pairs)
     finally:
         conn2.close()
+
+
+def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> None:
+    """
+    Verify 24h cloud collector health aggregation and automatic 🔴 red-flagging
+    when new_snapshots == 0, ERROR runs > 0, Pinnacle missing, or API credits <= 50.
+    """
+    cfg = load_settings(ROOT_DIR / "config" / "settings.yaml")
+    db_file = tmp_path / "health_check.db"
+    init_db(db_file)
+    now_utc = datetime(2026, 12, 16, 1, 7, 0, tzinfo=timezone.utc)  # 09:07 Beijing Time
+
+    conn = get_connection(db_file)
+    try:
+        # Case 1: Empty DB (0 snapshots in 24h) -> MUST trigger 🔴 alert at top and in health section
+        title_empty, body_empty = build_daily_digest(conn, cfg, now_utc=now_utc)
+        assert "🔴" in title_empty
+        assert "【☁️ 云端抓取体检｜过去 24 小时】" in body_empty
+        assert "24h新增快照为0" in body_empty
+
+        # Case 2: Healthy 24h runs + 2 matches with Pinnacle & soft books + yesterday backfilled 1/1
+        upsert_match(
+            conn,
+            {
+                "match_id": "m_yest",
+                "league": "basketball_nba",
+                "season": "2026-27",
+                "tipoff_utc": "2026-12-15T02:00:00Z",  # 2026-12-15 10:00 BJ (yesterday)
+                "home_team": "Boston Celtics",
+                "away_team": "Miami Heat",
+                "home_score": 112,
+                "away_score": 104,
+                "home_win": 1,
+            },
+        )
+        upsert_match(
+            conn,
+            {
+                "match_id": "m_today",
+                "league": "basketball_nba",
+                "season": "2026-27",
+                "tipoff_utc": "2026-12-16T03:00:00Z",  # 2026-12-16 11:00 BJ (today)
+                "home_team": "Los Angeles Lakers",
+                "away_team": "Golden State Warriors",
+            },
+        )
+        cap_24h = "2026-12-16T00:47:00Z"  # 08:47 BJ
+        insert_odds_snapshots(
+            conn,
+            [
+                {
+                    "match_id": "m_today",
+                    "captured_utc": cap_24h,
+                    "last_seen_utc": cap_24h,
+                    "mins_to_tipoff": 133.0,
+                    "bookmaker": "pinnacle",
+                    "book_tier": "sharp",
+                    "market_type": "h2h",
+                    "line_value": None,
+                    "odds_home": 1.85,
+                    "odds_away": 2.05,
+                    "is_suspended": 0,
+                },
+                {
+                    "match_id": "m_today",
+                    "captured_utc": cap_24h,
+                    "last_seen_utc": cap_24h,
+                    "mins_to_tipoff": 133.0,
+                    "bookmaker": "bet365",
+                    "book_tier": "soft",
+                    "market_type": "h2h",
+                    "line_value": None,
+                    "odds_home": 1.88,
+                    "odds_away": 1.98,
+                    "is_suspended": 0,
+                },
+            ],
+        )
+        record_collector_run(
+            conn,
+            run_utc=cap_24h,
+            events_found=6,
+            matches_with_odds=1,
+            new_snapshots=2,
+            api_credits_remaining=420,
+            status="OK",
+        )
+        set_kv_state(conn, "last_backfill_status", "OK")
+        conn.commit()
+
+        h_ok = compute_collector_health_24h(conn, cfg, now_utc=now_utc)
+        assert h_ok["ok_runs_24h"] == 1
+        assert h_ok["matches_24h"] == 1
+        assert h_ok["pin_matches_24h"] == 1
+        assert h_ok["avg_books_24h"] == pytest.approx(2.0)
+        assert h_ok["new_snaps_24h"] == 2
+        assert h_ok["latest_bj_hm"] == "08:47"
+        assert h_ok["yest_backfilled"] == 1 and h_ok["yest_total"] == 1
+        assert h_ok["anomalies"] == []
+
+        title_ok, body_ok = build_daily_digest(conn, cfg, now_utc=now_utc)
+        assert "☀️ NBA早报" in title_ok
+        assert "🔴" not in title_ok
+        assert "🟢 过去24小时运行正常" in body_ok
+        # Strictly 4 content lines under the health header
+        health_part = body_ok.split("【☁️ 云端抓取体检｜过去 24 小时】\n", 1)[1]
+        assert len(health_part.splitlines()) == 4
+
+        # Case 3: Inject ERROR run + low credits (<=50) + match missing Pinnacle -> 🔴 in top & health section
+        upsert_match(
+            conn,
+            {
+                "match_id": "m_no_pin",
+                "league": "basketball_nba",
+                "season": "2026-27",
+                "tipoff_utc": "2026-12-16T04:00:00Z",
+                "home_team": "Denver Nuggets",
+                "away_team": "Phoenix Suns",
+            },
+        )
+        insert_odds_snapshots(
+            conn,
+            [
+                {
+                    "match_id": "m_no_pin",
+                    "captured_utc": "2026-12-16T00:55:00Z",
+                    "last_seen_utc": "2026-12-16T00:55:00Z",
+                    "mins_to_tipoff": 185.0,
+                    "bookmaker": "bet365",
+                    "book_tier": "soft",
+                    "market_type": "h2h",
+                    "line_value": None,
+                    "odds_home": 1.90,
+                    "odds_away": 1.95,
+                    "is_suspended": 0,
+                }
+            ],
+        )
+        record_collector_run(
+            conn,
+            run_utc="2026-12-16T01:00:00Z",
+            events_found=0,
+            matches_with_odds=0,
+            new_snapshots=0,
+            api_credits_remaining=45,
+            status="ERROR",
+            error_msg="Timeout",
+        )
+        conn.commit()
+
+        title_bad, body_bad = build_daily_digest(conn, cfg, now_utc=now_utc)
+        assert "🔴 NBA早报预警" in title_bad
+        assert "🔴【云端抓取异常】" in body_bad
+        assert "采集报错1次" in body_bad
+        assert "Pinnacle缺失1场" in body_bad
+        assert "API余量仅45/500" in body_bad
+        assert "🔴 剩余额度与预警" in body_bad
+    finally:
+        conn.close()

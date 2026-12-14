@@ -26,7 +26,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from src.input.db_manager import DEFAULT_DB_PATH, DEFAULT_SETTINGS_PATH, get_connection, init_db, load_settings
 from src.input.nba_schedule_sync import to_chinese_team_name
-from src.input.odds_collector import parse_utc_iso
+from src.input.odds_collector import parse_utc_iso, to_utc_iso
 from src.output.ledger_and_risk import get_rolling_clv, get_rolling_drawdown
 from src.output.notifier import dispatch_mobile_push
 from src.output.shadow_ledger import ensure_shadow_tables, get_kv_state, set_kv_state
@@ -55,6 +55,134 @@ def _format_tier_summary(df: pd.DataFrame, tier: str) -> str:
     return f"  {TIER_EMOJI[tier]}：{len(sub)} 单（{wins}胜{losses}负｜虚拟盈亏 {pnl:+.0f} 元｜均CLV {clv_txt}）"
 
 
+def compute_collector_health_24h(
+    conn: sqlite3.Connection,
+    cfg: dict[str, Any],
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Aggregate past-24h cloud collector & backfill health metrics and anomaly flags.
+    """
+    ensure_shadow_tables(conn)
+    now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now_iso = to_utc_iso(now_dt)
+    since_24h_iso = to_utc_iso(now_dt - timedelta(hours=24))
+    yesterday_bj = (now_dt.astimezone(BJ_TZ) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    # 1. Collector run counts in past 24h
+    run_rows = conn.execute(
+        """
+        SELECT status, COUNT(*) AS cnt
+          FROM collector_runs
+         WHERE run_utc >= ?
+         GROUP BY status
+        """,
+        (since_24h_iso,),
+    ).fetchall()
+    run_counts = {str(r["status"]): int(r["cnt"]) for r in run_rows}
+    ok_runs_24h = run_counts.get("OK", 0)
+    skip_runs_24h = run_counts.get("SKIP", 0)
+    error_runs_24h = run_counts.get("ERROR", 0)
+
+    # 2. Snapshot volume & latest snapshot time (Beijing HH:MM)
+    total_snaps = int(conn.execute("SELECT COUNT(*) FROM odds_snapshots").fetchone()[0])
+    new_snaps_24h = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM odds_snapshots WHERE captured_utc >= ?",
+            (since_24h_iso,),
+        ).fetchone()[0]
+    )
+    latest_cap_row = conn.execute("SELECT MAX(captured_utc) AS mx FROM odds_snapshots").fetchone()
+    latest_cap_iso = latest_cap_row["mx"] if latest_cap_row and latest_cap_row["mx"] else None
+    latest_bj_hm = (
+        parse_utc_iso(str(latest_cap_iso)).astimezone(BJ_TZ).strftime("%H:%M")
+        if latest_cap_iso
+        else "无"
+    )
+
+    # 3. Bookmaker completeness over past 24h active snapshots (captured or last_seen)
+    cov_rows = conn.execute(
+        """
+        SELECT match_id,
+               COUNT(DISTINCT bookmaker) AS n_books,
+               MAX(CASE WHEN bookmaker = 'pinnacle' THEN 1 ELSE 0 END) AS has_pin
+          FROM odds_snapshots
+         WHERE captured_utc >= ? OR last_seen_utc >= ?
+         GROUP BY match_id
+        """,
+        (since_24h_iso, since_24h_iso),
+    ).fetchall()
+    matches_24h = len(cov_rows)
+    pin_matches_24h = sum(int(r["has_pin"]) for r in cov_rows)
+    avg_books_24h = (
+        sum(int(r["n_books"]) for r in cov_rows) / matches_24h if matches_24h > 0 else 0.0
+    )
+
+    # 4. Yesterday's finished-game score/closing-line backfill progress
+    all_matches = conn.execute(
+        "SELECT match_id, tipoff_utc, home_win FROM matches WHERE tipoff_utc < ?",
+        (now_iso,),
+    ).fetchall()
+    yest_total = 0
+    yest_backfilled = 0
+    for m in all_matches:
+        if _utc_to_bj_date(str(m["tipoff_utc"])) == yesterday_bj:
+            yest_total += 1
+            if m["home_win"] is not None:
+                yest_backfilled += 1
+    last_backfill_status = get_kv_state(conn, "last_backfill_status", "待运行")
+
+    # 5. Latest The Odds API remaining credits (collector_runs preferred, fallback to kv_state)
+    rem_row = conn.execute(
+        """
+        SELECT api_credits_remaining
+          FROM collector_runs
+         WHERE api_credits_remaining IS NOT NULL
+         ORDER BY run_utc DESC, run_id DESC
+         LIMIT 1
+        """
+    ).fetchone()
+    api_rem_int: int | None = None
+    if rem_row is not None and rem_row["api_credits_remaining"] is not None:
+        api_rem_int = int(rem_row["api_credits_remaining"])
+    else:
+        kv_rem = get_kv_state(conn, "last_odds_api_remaining", "")
+        if kv_rem:
+            try:
+                api_rem_int = int(float(kv_rem))
+            except (TypeError, ValueError):
+                api_rem_int = None
+
+    # 6. Anomaly rules (any triggers 🔴 in top banner AND health section)
+    anomalies: list[str] = []
+    if new_snaps_24h == 0:
+        anomalies.append("24h新增快照为0")
+    if error_runs_24h > 0:
+        anomalies.append(f"采集报错{error_runs_24h}次")
+    if matches_24h > 0 and pin_matches_24h < matches_24h:
+        anomalies.append(f"Pinnacle缺失{matches_24h - pin_matches_24h}场")
+    if api_rem_int is not None and api_rem_int <= 50:
+        anomalies.append(f"API余量仅{api_rem_int}/500")
+
+    return {
+        "ok_runs_24h": ok_runs_24h,
+        "skip_runs_24h": skip_runs_24h,
+        "error_runs_24h": error_runs_24h,
+        "matches_24h": matches_24h,
+        "new_snaps_24h": new_snaps_24h,
+        "total_snaps": total_snaps,
+        "latest_bj_hm": latest_bj_hm,
+        "pin_matches_24h": pin_matches_24h,
+        "avg_books_24h": avg_books_24h,
+        "yest_total": yest_total,
+        "yest_backfilled": yest_backfilled,
+        "last_backfill_status": last_backfill_status,
+        "api_rem_int": api_rem_int,
+        "anomalies": anomalies,
+    }
+
+
 def build_daily_digest(
     conn: sqlite3.Connection,
     cfg: dict[str, Any],
@@ -62,9 +190,10 @@ def build_daily_digest(
     now_utc: datetime | None = None,
 ) -> tuple[str, str]:
     """
-    Build the plain-Chinese 2-part 09:00 AM Beijing Daily Digest:
+    Build the plain-Chinese 3-part 09:00 AM Beijing Daily Digest:
       (a) 【昨日结算复盘】
       (b) 【今日赛程与三色状态】
+      (c) 【☁️ 云端抓取体检｜过去 24 小时】 (4 plain-Chinese lines)
     """
     ensure_shadow_tables(conn)
     now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -81,12 +210,10 @@ def build_daily_digest(
     rolling_clv = get_rolling_clv(conn, window=100, min_samples=100)
     is_halted = (rolling_dd >= float(rc["halt_max_drawdown"])) or (rolling_clv < float(rc["halt_rolling_100_clv"]))
 
-    api_rem_str = get_kv_state(conn, "last_odds_api_remaining", "未知")
-    api_low = False
-    try:
-        api_low = int(float(api_rem_str)) <= int(cfg.get("api", {}).get("min_remaining_credits", 20))
-    except (TypeError, ValueError):
-        pass
+    health = compute_collector_health_24h(conn, cfg, now_utc=now_dt)
+    api_rem_int = health["api_rem_int"]
+    api_rem_str = f"{api_rem_int}/500" if api_rem_int is not None else "未知"
+    api_low = api_rem_int is not None and api_rem_int <= int(cfg.get("api", {}).get("min_remaining_credits", 20))
 
     shadow_df = pd.read_sql_query("SELECT * FROM shadow_daily_ledger ORDER BY tipoff_utc ASC", conn)
     if not shadow_df.empty:
@@ -142,12 +269,14 @@ def build_daily_digest(
             else:
                 today_upcoming.append(f"  ⏳ {tip_hm} {a_zh}@{h_zh}（待进入赛前3小时窗口自动记账）")
 
-    # Assemble title & body
+    # Assemble title & top warning banner
     warn_lines: list[str] = []
     if is_halted:
         warn_lines.append("🔴【风控熔断预警】系统已触发 HALT_CIRCUIT_BREAKER 停机锁单！")
     if api_low:
         warn_lines.append(f"🔴【额度预警】The Odds API 剩余额度仅 {api_rem_str}（≤20 已休眠）！")
+    if health["anomalies"]:
+        warn_lines.append(f"🔴【云端抓取异常】{'；'.join(health['anomalies'])}，请及时检查！")
 
     title = (
         f"🔴 NBA早报预警｜{today_bj} 复盘与赛程"
@@ -177,6 +306,30 @@ def build_daily_digest(
         body_lines.append("  今日暂无未开赛 NBA 场次。")
     if today_started_cnt > 0:
         body_lines.append(f"  （另有 {today_started_cnt} 场今日早场已开赛，均已自动录账留待明日结算）")
+
+    # Section 3: Strictly 4 plain-Chinese lines of 24h Cloud Collector Health
+    body_lines.append("")
+    body_lines.append("【☁️ 云端抓取体检｜过去 24 小时】")
+    body_lines.append(
+        f"  抓取量：成功 {health['ok_runs_24h']} 次｜覆盖 {health['matches_24h']} 场｜"
+        f"新增 {health['new_snaps_24h']} 条（累计 {health['total_snaps']} 条）｜最新 {health['latest_bj_hm']}"
+    )
+    body_lines.append(
+        f"  机构完整度：Pinnacle 到齐 {health['pin_matches_24h']}/{health['matches_24h']} 场｜"
+        f"场均在线机构 {health['avg_books_24h']:.1f} 家"
+    )
+    body_lines.append(
+        f"  赛后回补与备份：昨日比分/封盘回补 {health['yest_backfilled']}/{health['yest_total']} 场"
+        f"（最近回补：{health['last_backfill_status']}）"
+    )
+    if health["anomalies"]:
+        body_lines.append(
+            f"  🔴 剩余额度与预警：API 剩余 {api_rem_str}｜异常：{'；'.join(health['anomalies'])}"
+        )
+    else:
+        body_lines.append(
+            f"  剩余额度与预警：API 剩余 {api_rem_str}｜🟢 过去24小时运行正常"
+        )
 
     return title, "\n".join(body_lines)
 

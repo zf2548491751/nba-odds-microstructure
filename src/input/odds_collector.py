@@ -490,6 +490,22 @@ class OddsCollector(BaseOddsProvider):
                 self.min_remaining_credits,
                 self.quota_sleep_minutes,
             )
+            from src.output.shadow_ledger import record_collector_run
+
+            q_conn = get_connection(self.db_path)
+            try:
+                record_collector_run(
+                    q_conn,
+                    run_utc=to_utc_iso(captured_utc),
+                    events_found=0,
+                    matches_with_odds=0,
+                    new_snapshots=0,
+                    api_credits_remaining=self.last_remaining_credits,
+                    status="SKIP",
+                    error_msg="QUOTA_SLEEP",
+                )
+            finally:
+                q_conn.close()
             return {
                 "status": "QUOTA_SLEEP",
                 "captured_utc": to_utc_iso(captured_utc),
@@ -501,10 +517,12 @@ class OddsCollector(BaseOddsProvider):
                 "quota": {"remaining": str(self.last_remaining_credits), "used": None},
             }
 
+        total_events_found = 0
         total_matches = 0
         total_inserted = 0
         total_updated = 0
         total_skipped_live = 0
+        called_odds_endpoint = False
         last_quota: dict[str, str | None] = {}
         status = "OK"
 
@@ -514,6 +532,7 @@ class OddsCollector(BaseOddsProvider):
                 # Step 1: Free /events pre-flight check
                 preflight_events, quota = self.fetch_events(sport)
                 last_quota = quota
+                total_events_found += len(preflight_events)
 
                 if self.is_quota_low():
                     logger.warning(
@@ -535,6 +554,7 @@ class OddsCollector(BaseOddsProvider):
                     continue
 
                 # Step 2: Paid /odds call (<=10 bookmakers, no regions)
+                called_odds_endpoint = True
                 events, quota = self.fetch_odds(sport)
                 last_quota = quota
 
@@ -571,10 +591,39 @@ class OddsCollector(BaseOddsProvider):
                 )
                 self.last_poll_interval_minutes = float(next_interval_min)
 
-            if self.last_remaining_credits is not None:
-                from src.output.shadow_ledger import set_kv_state
+            from src.output.shadow_ledger import record_collector_run, set_kv_state
 
+            if self.last_remaining_credits is not None:
                 set_kv_state(conn, "last_odds_api_remaining", str(self.last_remaining_credits))
+
+            run_log_status = "OK" if called_odds_endpoint else "SKIP"
+            record_collector_run(
+                conn,
+                run_utc=to_utc_iso(captured_utc),
+                events_found=total_events_found,
+                matches_with_odds=total_matches,
+                new_snapshots=total_inserted,
+                api_credits_remaining=self.last_remaining_credits,
+                status=run_log_status,
+                error_msg="QUOTA_SLEEP" if status == "QUOTA_SLEEP" else None,
+            )
+        except Exception as exc:
+            from src.output.shadow_ledger import record_collector_run
+
+            try:
+                record_collector_run(
+                    conn,
+                    run_utc=to_utc_iso(captured_utc),
+                    events_found=total_events_found,
+                    matches_with_odds=total_matches,
+                    new_snapshots=total_inserted,
+                    api_credits_remaining=self.last_remaining_credits,
+                    status="ERROR",
+                    error_msg=str(exc),
+                )
+            except Exception:
+                pass
+            raise
         finally:
             conn.close()
 

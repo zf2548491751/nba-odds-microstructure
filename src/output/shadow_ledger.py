@@ -52,12 +52,61 @@ CREATE TABLE IF NOT EXISTS system_kv_state (
     value       TEXT NOT NULL,
     updated_utc TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS collector_runs (
+    run_id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_utc                TEXT NOT NULL,
+    events_found           INTEGER NOT NULL DEFAULT 0,
+    matches_with_odds      INTEGER NOT NULL DEFAULT 0,
+    new_snapshots          INTEGER NOT NULL DEFAULT 0,
+    api_credits_remaining  INTEGER,
+    status                 TEXT NOT NULL CHECK(status IN ('OK','SKIP','ERROR')),
+    error_msg              TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_collector_runs_utc
+    ON collector_runs (run_utc);
 """
 
 
 def ensure_shadow_tables(conn: sqlite3.Connection) -> None:
     conn.executescript(SHADOW_DDL)
     conn.commit()
+
+
+def record_collector_run(
+    conn: sqlite3.Connection,
+    *,
+    run_utc: str,
+    events_found: int,
+    matches_with_odds: int,
+    new_snapshots: int,
+    api_credits_remaining: int | None,
+    status: str,
+    error_msg: str | None = None,
+) -> None:
+    """Record one lightweight execution summary of OddsCollector.poll_once()."""
+    ensure_shadow_tables(conn)
+    norm_status = status if status in ("OK", "SKIP", "ERROR") else "ERROR"
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO collector_runs (
+                run_utc, events_found, matches_with_odds, new_snapshots,
+                api_credits_remaining, status, error_msg
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_utc,
+                int(events_found),
+                int(matches_with_odds),
+                int(new_snapshots),
+                int(api_credits_remaining) if api_credits_remaining is not None else None,
+                norm_status,
+                (error_msg[:300] if error_msg else None),
+            ),
+        )
 
 
 def set_kv_state(conn: sqlite3.Connection, key: str, value: str) -> None:
