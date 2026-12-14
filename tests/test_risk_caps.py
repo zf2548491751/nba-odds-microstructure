@@ -32,7 +32,15 @@ from src.output.ledger_and_risk import (
     settle_finished_bets,
 )
 from src.output.monitoring import audit_feature_drift, compute_psi, settle_clv_for_bets
-from src.output.notifier import build_signal_payload, send_webhook_alert
+from src.output.notifier import (
+    build_signal_payload,
+    dispatch_mobile_push,
+    format_green_card_message,
+    format_risk_alert_message,
+    record_sent_notification,
+    send_webhook_alert,
+    should_send_green_card,
+)
 from src.output.pricing_adapter import MicrostructurePricingAdapter
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -423,3 +431,84 @@ def test_atomic_ledger_clv_settlement_and_psi_drift(tmp_path: Path) -> None:
     assert "f_drifted" in audit["drifted_features"]
     assert "f_stable" not in audit["drifted_features"]
     assert audit["retrain_required"] is True
+
+
+def test_mobile_push_template_and_antispam_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Verify:
+    1. Exact 4-line plain-Chinese Green Card title & body formatting.
+    2. SQLite anti-spam dedup: blocks duplicate sends unless odds improved AND EV rose >= +1.5%.
+    3. Mocked HTTP POST dispatch to both Bark and PushPlus, and silent no-op when unconfigured.
+    """
+    title, body = format_green_card_message(
+        home_team="Boston Celtics",
+        away_team="Los Angeles Lakers",
+        side="home",
+        target_book="bet365",
+        mins_to_tipoff=29.6,
+        alert_odds=1.92,
+        p_final=0.56,
+        min_ev=0.03,
+        stake_amt=125.0,
+        stake_pct=0.0125,
+        ev=0.0752,
+        paper_trading=True,
+    )
+    assert title == "🟢 NBA信号｜波士顿凯尔特人 胜（模拟盘）"
+    lines = body.splitlines()
+    assert len(lines) == 4
+    assert lines[0] == "比赛：洛杉矶湖人 @ 波士顿凯尔特人（距开赛约 30 分钟）"
+    assert lines[1] == "怎么买：在 BET365 买 波士顿凯尔特人 胜（全场独赢含加时）"
+    assert lines[2] == "看赔率：当前 1.92（底线 1.84，低于底线放弃）"
+    assert lines[3] == "买多少：建议 125 元（占本金 1.25%，优势 +7.5%）"
+
+    r_title, _ = format_risk_alert_message("HALT_CIRCUIT_BREAKER", "回撤超标")
+    assert r_title.startswith("🔴")
+
+    # SQLite anti-spam deduplication check
+    db_file = tmp_path / "notif_dedup.db"
+    init_db(db_file)
+    conn = get_connection(db_file)
+    try:
+        assert should_send_green_card(conn, "m1", "home", "bet365", 1.92, 0.050) is True
+        record_sent_notification(conn, "m1", "home", "bet365", 1.92, 0.050)
+        # Same odds/EV -> blocked
+        assert should_send_green_card(conn, "m1", "home", "bet365", 1.92, 0.050) is False
+        # Higher odds but EV only +0.8% (< 1.5%) -> still blocked
+        assert should_send_green_card(conn, "m1", "home", "bet365", 1.94, 0.058) is False
+        # Higher odds AND EV >= +1.5% -> allowed!
+        assert should_send_green_card(conn, "m1", "home", "bet365", 1.98, 0.066) is True
+    finally:
+        conn.close()
+
+    # Mocked Bark + PushPlus HTTP dispatch
+    calls: list[tuple[str, dict]] = []
+
+    class FakeResp:
+        status_code = 200
+        text = '{"code": 200}'
+        def json(self):
+            return {"code": 200}
+
+    def fake_post(url: str, json: dict, timeout: int = 12):
+        calls.append((url, json))
+        return FakeResp()
+
+    monkeypatch.setattr("src.output.notifier.requests.post", fake_post)
+    res = dispatch_mobile_push(
+        title,
+        body,
+        bark_url="https://api.day.app/test_key/",
+        pushplus_token="test_pp_token",
+    )
+    assert res == {"bark": True, "pushplus": True}
+    assert len(calls) == 2
+    assert calls[0][1]["group"] == "NBA信号"
+    assert calls[1][0] == "https://www.pushplus.plus/send"
+    assert calls[1][1]["token"] == "test_pp_token"
+
+    # Silent no-op when neither channel configured
+    res_empty = dispatch_mobile_push(title, body, bark_url="", pushplus_token="")
+    assert res_empty == {}

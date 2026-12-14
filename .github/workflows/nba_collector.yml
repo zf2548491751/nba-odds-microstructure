@@ -64,6 +64,8 @@ jobs:
         env:
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
           ODDSPAPI_API_KEY: ${{ secrets.ODDSPAPI_API_KEY }}
+          BARK_PUSH_URL: ${{ secrets.BARK_PUSH_URL }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
         run: |
           python scripts/run_collector.py --once
           python scripts/run_live_scanner.py --once

@@ -19,7 +19,14 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from src.input.db_manager import get_connection
 from src.input.odds_collector import OddsCollector
+from src.output.notifier import (
+    dispatch_mobile_push,
+    format_risk_alert_message,
+    record_system_alert,
+    should_send_daily_system_alert,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -88,7 +95,20 @@ def main() -> None:
 
     if args.once:
         collector = OddsCollector(settings_path=args.settings, db_path=args.db)
-        collector.poll_once()
+        summary = collector.poll_once()
+        if summary.get("status") == "QUOTA_SLEEP":
+            conn = get_connection(collector.db_path)
+            try:
+                if should_send_daily_system_alert(conn, "QUOTA_SLEEP"):
+                    rem = (summary.get("quota") or {}).get("remaining", "<=20")
+                    title, body = format_risk_alert_message(
+                        "QUOTA_SLEEP",
+                        f"免费 The Odds API 剩余额度仅剩 {rem} 次（<= 20），采集器已自动休眠停抓防超额。",
+                    )
+                    if any(dispatch_mobile_push(title, body).values()):
+                        record_system_alert(conn, "QUOTA_SLEEP")
+            finally:
+                conn.close()
         collector.backfill_scores(days_from=3)
     else:
         run_daemon(args.settings, args.db)

@@ -51,7 +51,17 @@ from src.output.ledger_and_risk import (
     settle_finished_bets,
 )
 from src.output.monitoring import settle_clv_for_bets
-from src.output.notifier import build_signal_payload, send_webhook_alert
+from src.output.notifier import (
+    build_signal_payload,
+    dispatch_mobile_push,
+    format_green_card_message,
+    format_risk_alert_message,
+    record_sent_notification,
+    record_system_alert,
+    send_webhook_alert,
+    should_send_daily_system_alert,
+    should_send_green_card,
+)
 from src.output.pricing_adapter import MicrostructurePricingAdapter
 from src.process.microstructure import build_features
 
@@ -276,8 +286,37 @@ def scan_once(
                 )
                 send_webhook_alert(payload, webhook_url=webhook_url)
                 actions_log.append(payload)
-            elif dec["action"] in ("MANUAL_REVIEW_DIRTY_EV", "HALT_CIRCUIT_BREAKER"):
-                logger.warning("Guard triggered for %s: %s", match_id, dec)
+
+                # Mobile Push (Bark / PushPlus) with anti-spam SQLite deduplication
+                if should_send_green_card(conn, match_id, best_side, tgt_book, best_odds, dec["ev"]):
+                    title, body = format_green_card_message(
+                        home_team=m["home_team"],
+                        away_team=m["away_team"],
+                        side=best_side,
+                        target_book=tgt_book,
+                        mins_to_tipoff=mtt,
+                        alert_odds=best_odds,
+                        p_final=best_p,
+                        min_ev=min_ev,
+                        stake_amt=dec["stake_amt"],
+                        stake_pct=dec["stake_pct"],
+                        ev=dec["ev"],
+                        paper_trading=paper_trading,
+                    )
+                    push_res = dispatch_mobile_push(title, body)
+                    if any(push_res.values()):
+                        record_sent_notification(conn, match_id, best_side, tgt_book, best_odds, dec["ev"])
+            elif dec["action"] == "HALT_CIRCUIT_BREAKER":
+                logger.warning("Circuit breaker triggered for %s: %s", match_id, dec)
+                if should_send_daily_system_alert(conn, "HALT_CIRCUIT_BREAKER"):
+                    title, body = format_risk_alert_message(
+                        "HALT_CIRCUIT_BREAKER",
+                        f"滚动回撤={rolling_dd*100:.2f}%，近100场CLV={rolling_clv*100:+.2f}%。系统已自动停机锁单，请登录看板核查。",
+                    )
+                    if any(dispatch_mobile_push(title, body).values()):
+                        record_system_alert(conn, "HALT_CIRCUIT_BREAKER")
+            elif dec["action"] == "MANUAL_REVIEW_DIRTY_EV":
+                logger.warning("Dirty-EV guard triggered for %s: %s", match_id, dec)
     finally:
         conn.close()
 
