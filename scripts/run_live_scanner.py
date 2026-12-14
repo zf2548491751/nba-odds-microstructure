@@ -42,6 +42,7 @@ from src.input.db_manager import (
 from src.input.devig import devig_two_way
 from src.input.odds_collector import parse_utc_iso, to_utc_iso
 from src.output.decision_engine import decide_signal
+from src.output.daily_digest import maybe_send_daily_digest
 from src.output.ledger_and_risk import (
     get_daily_exposure_pct,
     get_rolling_clv,
@@ -63,6 +64,7 @@ from src.output.notifier import (
     should_send_green_card,
 )
 from src.output.pricing_adapter import MicrostructurePricingAdapter
+from src.output.shadow_ledger import record_shadow_tiers_for_match
 from src.process.microstructure import build_features
 
 logging.basicConfig(
@@ -198,6 +200,20 @@ def scan_once(
             p_home = float(pred["p_final"])
             p_sharp_home = float(pred["p_sharp"])
 
+            # Isolated 3-tier shadow ledger (GREEN / BLUE / PURPLE) for 5..180m window
+            record_shadow_tiers_for_match(
+                conn,
+                match_id=match_id,
+                tipoff_utc=m["tipoff_utc"],
+                recorded_utc=now_iso,
+                mins_to_tipoff=mtt,
+                home_team=m["home_team"],
+                away_team=m["away_team"],
+                p_sharp_home=p_sharp_home,
+                online_h2h=online_h2h,
+                cfg=cfg,
+            )
+
             # Pick best available quote among ONLINE soft/target books (fallback to sharp if none online)
             online_exec = online_h2h[online_h2h["book_tier"].isin(["soft", "target"])]
             pool = online_exec if not online_exec.empty else online_h2h
@@ -287,8 +303,16 @@ def scan_once(
                 send_webhook_alert(payload, webhook_url=webhook_url)
                 actions_log.append(payload)
 
-                # Mobile Push (Bark / PushPlus) with anti-spam SQLite deduplication
-                if should_send_green_card(conn, match_id, best_side, tgt_book, best_odds, dec["ev"]):
+                # Mode 2 Realtime Push: ONLY 🟢 GREEN within 5..180m window + SQLite anti-spam dedup
+                notif_cfg = cfg.get("notifications", {})
+                rt_enabled = bool(notif_cfg.get("realtime_green_push", True))
+                rt_min = float(notif_cfg.get("realtime_min_mtt", 5))
+                rt_max = float(notif_cfg.get("realtime_max_mtt", 180))
+                if (
+                    rt_enabled
+                    and rt_min <= mtt <= rt_max
+                    and should_send_green_card(conn, match_id, best_side, tgt_book, best_odds, dec["ev"])
+                ):
                     title, body = format_green_card_message(
                         home_team=m["home_team"],
                         away_team=m["away_team"],
@@ -317,6 +341,9 @@ def scan_once(
                         record_system_alert(conn, "HALT_CIRCUIT_BREAKER")
             elif dec["action"] == "MANUAL_REVIEW_DIRTY_EV":
                 logger.warning("Dirty-EV guard triggered for %s: %s", match_id, dec)
+
+        # Mode 2 Daily 09:00 AM Beijing 3-tier digest (strictly once per Beijing day)
+        maybe_send_daily_digest(conn, cfg, now_utc=now_dt)
     finally:
         conn.close()
 

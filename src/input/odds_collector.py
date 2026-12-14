@@ -570,6 +570,11 @@ class OddsCollector(BaseOddsProvider):
                     [m["tipoff_utc"] for m in upcoming], captured_utc, self.cfg
                 )
                 self.last_poll_interval_minutes = float(next_interval_min)
+
+            if self.last_remaining_credits is not None:
+                from src.output.shadow_ledger import set_kv_state
+
+                set_kv_state(conn, "last_odds_api_remaining", str(self.last_remaining_credits))
         finally:
             conn.close()
 

@@ -88,6 +88,7 @@ jobs:
       - name: Checkpoint SQLite WAL into single file & upload to Release live-db
         env:
           GH_TOKEN: ${{ github.token }}
+          MANUAL_BACKFILL: ${{ inputs.backfill }}
         run: |
           python -c "
           import sqlite3
@@ -99,3 +100,38 @@ jobs:
           ls -lh data/nba_odds_market.db
           gh release upload live-db data/nba_odds_market.db --clobber
           echo "Uploaded updated nba_odds_market.db to Release live-db."
+
+          if [ -f data/daily_review_ledger.csv ]; then
+            gh release upload live-db data/daily_review_ledger.csv --clobber
+            echo "Uploaded daily_review_ledger.csv to Release live-db."
+          fi
+
+          # Daily anti-loss backup on UTC 12:xx batch (or manual backfill=true)
+          UTC_HOUR=$(date -u +%H)
+          if [ "$UTC_HOUR" = "12" ] || [ "$MANUAL_BACKFILL" = "true" ]; then
+            TODAY_UTC=$(date -u +%Y-%m-%d)
+            BAK_FILE="data/nba_odds_market_${TODAY_UTC}.db"
+            cp data/nba_odds_market.db "$BAK_FILE"
+
+            if ! gh release view db-backups >/dev/null 2>&1; then
+              gh release create db-backups \
+                --title "Daily & Monthly NBA DB Backups" \
+                --notes "Automated 14-day rolling daily backups + permanent monthly (1st of month) snapshots."
+            fi
+
+            gh release upload db-backups "$BAK_FILE" --clobber
+            echo "Uploaded daily anti-loss backup: $BAK_FILE"
+
+            # Prune daily backups older than 14 days while permanently keeping YYYY-MM-01.db
+            CUTOFF=$(date -u -d '14 days ago' +%Y-%m-%d)
+            ASSETS=$(gh release view db-backups --json assets -q '.assets[].name' || true)
+            for ASSET in $ASSETS; do
+              if [[ "$ASSET" =~ ^nba_odds_market_([0-9]{4}-[0-9]{2}-[0-9]{2})\.db$ ]]; then
+                ADATE="${BASH_REMATCH[1]}"
+                if [[ "$ADATE" != *-01 ]] && [[ "$ADATE" < "$CUTOFF" ]]; then
+                  echo "Pruning expired daily backup (>14d): $ASSET"
+                  gh release delete-asset db-backups "$ASSET" -y || true
+                fi
+              fi
+            done
+          fi

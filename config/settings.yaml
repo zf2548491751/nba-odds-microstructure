@@ -64,3 +64,11 @@ execution_safety:
   bankroll_usd: 10000.0
   scan_windows_minutes: [60, 30, 15]  # Pre-tipoff scan checkpoints (T-60m / T-30m / T-15m)
   notifier_webhook_url: "${ALERT_WEBHOOK_URL}"
+
+notifications:
+  mode: "mode2_digest_and_realtime_green"
+  realtime_green_push: true       # Realtime 4-line push ONLY for 🟢 GREEN within 5..180 min before tipoff
+  realtime_min_mtt: 5             # Do not push < 5 min before tipoff
+  realtime_max_mtt: 180           # Do not disturb > 3h before tipoff (e.g. overnight early lines)
+  daily_digest_enabled: true      # Daily 9:00 AM Beijing 3-tier review + today's slate digest
+  daily_digest_bj_hour: 9         # 09:00 Beijing Time == 01:00 UTC (reuses existing 01:07 UTC cron)

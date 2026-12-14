@@ -53,6 +53,7 @@ from src.output.ledger_and_risk import (
     record_prediction_and_paper_bet,
 )
 from src.output.pricing_adapter import MicrostructurePricingAdapter
+from src.output.shadow_ledger import ensure_shadow_tables
 from src.process.microstructure import build_features
 
 BJ_TZ = timezone(timedelta(hours=8))
@@ -337,11 +338,12 @@ def _kpi_card(col, label: str, value: str, hint: str) -> None:
 
 def _load_dashboard_data(
     db_path: Path,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     init_db(db_path)
     conn = get_connection(db_path)
     try:
         _ensure_skipped_table(conn)
+        ensure_shadow_tables(conn)
         matches = pd.read_sql_query("SELECT * FROM matches ORDER BY tipoff_utc ASC", conn)
         snaps = pd.read_sql_query(
             "SELECT * FROM odds_snapshots ORDER BY captured_utc ASC LIMIT 10000", conn
@@ -349,9 +351,10 @@ def _load_dashboard_data(
         ledger = pd.read_sql_query("SELECT * FROM paper_ledger ORDER BY bet_id ASC", conn)
         clv = pd.read_sql_query("SELECT * FROM clv_settlements ORDER BY bet_id ASC", conn)
         skipped = pd.read_sql_query("SELECT * FROM skipped_signals ORDER BY skip_id DESC LIMIT 200", conn)
+        shadow = pd.read_sql_query("SELECT * FROM shadow_daily_ledger ORDER BY tipoff_utc DESC, tier ASC", conn)
     finally:
         conn.close()
-    return matches, snaps, ledger, clv, skipped
+    return matches, snaps, ledger, clv, skipped, shadow
 
 
 def _evaluate_upcoming_candidates(
@@ -505,7 +508,7 @@ def main() -> None:
     bankroll = float(safety.get("bankroll_usd", 10000.0))
     now_bj = datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
-    matches_df, snaps_df, ledger_df, clv_df, skipped_df = _load_dashboard_data(db_path)
+    matches_df, snaps_df, ledger_df, clv_df, skipped_df, shadow_df = _load_dashboard_data(db_path)
 
     if not matches_df.empty:
         matches_df["home_zh"] = matches_df["home_team"].apply(to_chinese_team_name)
@@ -591,11 +594,12 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
-    # ---- 4 个核心监控页签 ----
-    tab1, tab2, tab3, tab4 = st.tabs(
+    # ---- 5 个核心监控页签 ----
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(
         [
             "⚡ 极简投注面板",
             "💰 纸面账本与 CLV",
+            "🎨 分层复盘（🟢绿 / 🔵蓝 / 🟣紫）",
             "🛡️ 风控铁锁与散点",
             "🧪 模型体检与回测",
         ]
@@ -1030,9 +1034,95 @@ def main() -> None:
                 st.dataframe(skipped_df, width="stretch", hide_index=True)
 
     # =========================================================================
-    # TAB 3: 风控铁锁与散点
+    # TAB 3: 分层复盘（🟢绿 / 🔵蓝 / 🟣紫）—— 独立影子表，绝不污染主账本与熔断
     # =========================================================================
     with tab3:
+        st.markdown(
+            '<div class="explain-box">'
+            "<b>三层影子复盘说明（与主账本和风控熔断 100% 物理隔离）：</b><br/>"
+            "🟢 <b>绿灯</b>（镜像规则 C：EV 3%~12%，赔率≤3.0，1/8凯利）｜"
+            "🔵 <b>蓝灯</b>（观察盘：EV 0.5%~3.0%，虚拟平推 100 元）｜"
+            "🟣 <b>紫灯</b>（全量预测盘：每场进入临场窗的 NBA 均记 1 单，虚拟平推 100 元）。"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+
+        if shadow_df.empty:
+            st.info("暂无三色影子复盘记录。云端每 20 分钟轮询进入赛前 5~180 分钟窗口后会自动写入。")
+        else:
+            tier_cn = {"GREEN": "🟢 绿灯 (规则C)", "BLUE": "🔵 蓝灯 (观察盘)", "PURPLE": "🟣 紫灯 (全量预测)"}
+            sum_rows = []
+            for tkey in ("GREEN", "BLUE", "PURPLE"):
+                sub = shadow_df[shadow_df["tier"] == tkey]
+                sub_s = sub[sub["status"].isin(["WON", "LOST", "PUSH"])]
+                wr = float((sub_s["status"] == "WON").mean() * 100.0) if not sub_s.empty else np.nan
+                pnl_sum = float(sub_s["pnl_amt"].fillna(0.0).sum()) if not sub_s.empty else 0.0
+                stk_sum = float(sub_s["stake_amt"].fillna(0.0).sum()) if not sub_s.empty else 0.0
+                roi_pct = (pnl_sum / stk_sum * 100.0) if stk_sum > 0 else np.nan
+                clv_avg = float(sub["clv_pct"].mean() * 100.0) if sub["clv_pct"].notna().any() else np.nan
+                sum_rows.append(
+                    {
+                        "分层": tier_cn[tkey],
+                        "总场数": int(len(sub)),
+                        "已结算": int(len(sub_s)),
+                        "胜率 (%)": f"{wr:.1f}%" if np.isfinite(wr) else "—",
+                        "累计虚拟盈亏 (元)": round(pnl_sum, 1),
+                        "虚拟 ROI (%)": f"{roi_pct:+.2f}%" if np.isfinite(roi_pct) else "—",
+                        "平均 CLV (%)": f"{clv_avg:+.2f}%" if np.isfinite(clv_avg) else "—",
+                    }
+                )
+            st.dataframe(pd.DataFrame(sum_rows), width="stretch", hide_index=True)
+
+            # 累计虚拟收益对比曲线
+            settled_sh = shadow_df[shadow_df["status"].isin(["WON", "LOST", "PUSH"])].sort_values("tipoff_utc", ascending=True).copy()
+            if not settled_sh.empty:
+                settled_sh["累计虚拟盈亏"] = settled_sh.groupby("tier")["pnl_amt"].cumsum()
+                settled_sh["时间"] = pd.to_datetime(settled_sh["tipoff_utc"], utc=True).dt.tz_convert(BJ_TZ)
+                settled_sh["分层"] = settled_sh["tier"].map(tier_cn)
+                line_sh = (
+                    alt.Chart(settled_sh)
+                    .mark_line(point=True, strokeWidth=2.5)
+                    .encode(
+                        x=alt.X("时间:T", title="比赛时间（北京）"),
+                        y=alt.Y("累计虚拟盈亏:Q", title="累计虚拟盈亏（元）"),
+                        color=alt.Color(
+                            "分层:N",
+                            scale=alt.Scale(
+                                domain=["🟢 绿灯 (规则C)", "🔵 蓝灯 (观察盘)", "🟣 紫灯 (全量预测)"],
+                                range=["#10b981", "#2563eb", "#9333ea"],
+                            ),
+                        ),
+                        tooltip=["分层", "status", "odds_recorded", "pnl_amt", "累计虚拟盈亏"],
+                    )
+                    .properties(height=280)
+                    .interactive()
+                )
+                zero_sh = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(strokeDash=[5, 5], color="#94a3b8").encode(y="y:Q")
+                st.altair_chart(line_sh + zero_sh, width="stretch")
+
+            st.markdown("#### 📋 每日每场三色预测与赛果明细（按开赛时间倒序）")
+            sh_disp = pd.DataFrame(
+                {
+                    "开赛(北京)": shadow_df["tipoff_utc"].apply(_utc_to_bj_str),
+                    "分层": shadow_df["tier"].map(tier_cn),
+                    "对阵": shadow_df["away_team"].apply(to_chinese_team_name) + " @ " + shadow_df["home_team"].apply(to_chinese_team_name),
+                    "方向": shadow_df["side"].map({"home": "主胜", "away": "客胜"}),
+                    "机构": shadow_df["target_book"].str.upper(),
+                    "基准胜率(%)": (shadow_df["p_sharp"] * 100).round(1),
+                    "记录赔率": shadow_df["odds_recorded"].round(2),
+                    "记录EV(%)": (shadow_df["ev_recorded"] * 100).round(2),
+                    "虚拟注码": shadow_df["stake_amt"].round(0),
+                    "赛果": shadow_df["status"].map(STATUS_LABELS),
+                    "虚拟盈亏": shadow_df["pnl_amt"].apply(lambda x: f"{x:+.1f}" if pd.notna(x) else "—"),
+                    "CLV(%)": shadow_df["clv_pct"].apply(lambda x: f"{x*100:+.2f}%" if pd.notna(x) else "—"),
+                }
+            )
+            st.dataframe(sh_disp.head(100), width="stretch", hide_index=True)
+
+    # =========================================================================
+    # TAB 4: 风控铁锁与散点
+    # =========================================================================
+    with tab4:
         col_l, col_r = st.columns([1.15, 1.35])
         with col_l:
             st.markdown(
@@ -1080,9 +1170,9 @@ def main() -> None:
                 st.info("当模拟盘产生已收盘结算的注单后，这里会画出每笔单子的 EV 与 CLV 散点图。")
 
     # =========================================================================
-    # TAB 4: 模型体检报告（回测准入门禁 & 特征漂移 PSI）
+    # TAB 5: 模型体检报告（回测准入门禁 & 特征漂移 PSI）
     # =========================================================================
-    with tab4:
+    with tab5:
         report_path = ROOT_DIR / "data" / "backtest_report.json"
         if report_path.exists():
             with report_path.open("r", encoding="utf-8") as f:
