@@ -1,0 +1,46 @@
+# Feature Specification (AI_AGENT_SPEC v2.0 - Section 2.1)
+# All microstructure features are computed strictly in Log-Odds space with zero future leakage.
+
+alignment:
+  tolerance_minutes: 15
+  direction: "backward"
+
+rolling_windows_minutes:
+  short: 15
+  medium: 60
+  long: 240
+  open: "earliest"
+
+spread_to_ml:
+  sigma_pts: 12.0
+  key_numbers: [3.5, 5.5, 7.5]
+
+feature_clusters:
+  cluster_a_sharp_momentum_jump:
+    - sharp_dlogit_15m
+    - sharp_dlogit_60m
+    - sharp_dlogit_240m
+    - sharp_dlogit_open
+    - sharp_jump_intensity_60m
+    - sharp_reversal_flag
+  cluster_b_cross_book_sync:
+    - steam_sync_ratio_15m
+    - sharp_lead_soft_30m
+    - cross_book_std_logit
+    - active_book_count
+  cluster_c_sharp_soft_rlm:
+    - sharp_soft_gap_now
+    - sharp_soft_gap_d60m
+    - sharp_target_gap_now
+    - rlm_score
+  cluster_d_vig_informed_flow:
+    - sharp_vig_now
+    - sharp_vig_d60m
+    - soft_vig_expansion_60m
+    - shin_z_now
+    - power_shin_diff
+  cluster_e_time_decay_cross_market:
+    - time_weighted_mom_60m
+    - key_num_cross_flag
+    - spread_ml_gap_now
+    - soft_suspended_ratio

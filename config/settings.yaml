@@ -1,0 +1,66 @@
+# NBA Pure-Odds Microstructure (Top-Down) Quant System Configuration
+# Follows AI_AGENT_SPEC v2.0 (Section 1.1) + Zero-Paid Testing Patch
+
+api:
+  provider: "the_odds_api"        # "the_odds_api" | "oddspapi" (Phase 2 adapter reserved)
+  odds_api_base: "https://api.the-odds-api.com/v4"
+  odds_api_key: "${ODDS_API_KEY}"
+  oddspapi_base: "https://api.oddspapi.io/v1"
+  oddspapi_key: "${ODDSPAPI_API_KEY}"
+  min_remaining_credits: 20       # Auto-sleep & halt /odds calls when x-requests-remaining <= 20
+  quota_sleep_minutes: 360        # Sleep interval (6h) when quota guard triggers
+  dedup_gap_multiplier: 1.8       # Max gap <= 1.8 * poll_interval to UPDATE last_seen_utc
+  timeout_seconds: 30
+  max_retries: 4
+  retry_wait_seconds: 15
+
+database:
+  path: "data/nba_odds_market.db"
+
+league:
+  sport_keys: ["basketball_nba"]  # Optional expansion: ["basketball_nba", "basketball_ncaab"]
+  markets: ["h2h"]                # Testing phase: 1 Credit/call; expand to ["h2h", "spreads", "totals"] later
+  use_bookmakers_param: true      # Disable regions="eu,us"; <=10 cross-region bookmakers count as 1 region
+  max_bookmakers_per_call: 10
+  odds_format: "decimal"          # Enforce Decimal Odds globally; convert American/HK on ingest
+
+bookmakers:
+  sharp: ["pinnacle", "circa", "bookmaker", "betfair_ex_eu"]  # 4 sharp books (Primary: pinnacle)
+  soft: ["bet365", "draftkings", "fanduel", "williamhill", "betmgm", "unibet"]  # 6 soft books (total <= 10)
+  target: ["pinnacle"]            # Override with actual execution book (e.g., "sporttery" for 竞彩)
+
+polling_tiers_minutes:            # Based on min(mins_to_tipoff) among active upcoming games
+  early_gt_24h: 180               # T > 1440m: capture Open Line
+  mid_2h_to_24h: 45               # 120m < T <= 1440m: track retail drift
+  late_0_to_2h: 5                 # 0m < T <= 120m: high-limit sharp/hedge window (optional 1-2m)
+  closing_snap: 2                 # T <= 2m: mandatory Closing Line snapshot for CLV settlement
+  live_exclude: 0                 # T <= 0m: STOP polling; NEVER ingest in-play odds into pre-game table
+
+channel_execution:
+  mode: "low_vig_ev"              # Enum: "low_vig_ev" | "high_vig_sniper"
+  low_vig_params:
+    min_ev: 0.020
+    max_ev_dirty_guard: 0.15
+    max_odds: 3.00                # Testing phase: tightened from 4.50 to 3.00 to avoid high-variance longshots
+    min_soft_deviating: 2
+  high_vig_params:
+    shield_gap_logit: 0.12
+    sniper_sharp_dp: 0.06
+    sniper_target_stale_mins: 15
+    min_ev: 0.03
+
+risk_controls:
+  kelly_fraction: 0.125           # Start 1/8 Kelly; unlock 0.25 only after N >= 300 & CLV > 0
+  max_single_match_pct: 0.015     # Hard cap 1.5% bankroll per match
+  max_daily_exposure_pct: 0.080   # Hard cap 8.0% bankroll per UTC calendar day
+  one_bet_per_match: true         # Deduplicate h2h vs spread correlation
+  halt_max_drawdown: 0.150        # Auto-circuit breaker -> HALT_TO_PAPER
+  halt_rolling_100_clv: 0.000     # Auto-circuit breaker if rolling 100-bet CLV < 0
+
+execution_safety:
+  paper_trading: true             # LOCKED to paper trading until real-data GATE_PASS == true
+  use_residual_booster: false     # LOCKED booster=None -> graceful fallback to Pinnacle Power+Shin P_sharp
+  booster_model_path: ""          # Set trained LightGBM path ONLY after real-data GATE_PASS == true
+  bankroll_usd: 10000.0
+  scan_windows_minutes: [60, 30, 15]  # Pre-tipoff scan checkpoints (T-60m / T-30m / T-15m)
+  notifier_webhook_url: "${ALERT_WEBHOOK_URL}"

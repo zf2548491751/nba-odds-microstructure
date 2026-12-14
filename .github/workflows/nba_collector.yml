@@ -1,0 +1,99 @@
+name: NBA Cloud Collector & Paper Scanner
+
+on:
+  schedule:
+    # NBA active hours: every 20 minutes from UTC 21:00 to 04:47 (24 runs/day)
+    - cron: "7,27,47 21-23,0-4 * * *"
+    # Post-game settlement (UTC 12:15) & mid-day patrol (UTC 17:15) (2 runs/day)
+    - cron: "15 12,17 * * *"
+  workflow_dispatch:
+    inputs:
+      backfill:
+        description: "Run post-game score backfill & CLV settlement in this run"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: nba-collector-live-db
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  collect-and-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10 with pip cache
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Ensure live-db Release exists & download nba_odds_market.db
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data
+          if ! gh release view live-db >/dev/null 2>&1; then
+            echo "Creating Release tag 'live-db' for persistent SQLite storage..."
+            gh release create live-db \
+              --title "Live NBA Odds Database" \
+              --notes "Automated SQLite WAL database storage for GitHub Actions (never committed to git history)."
+          fi
+          if gh release download live-db -p "nba_odds_market.db" -D data --clobber >/dev/null 2>&1; then
+            echo "Downloaded existing data/nba_odds_market.db from Release live-db."
+            ls -lh data/nba_odds_market.db
+          else
+            echo "No existing nba_odds_market.db asset yet; will initialize fresh DB."
+          fi
+
+      - name: Run Odds Collector & Live Paper Scanner
+        env:
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+          ODDSPAPI_API_KEY: ${{ secrets.ODDSPAPI_API_KEY }}
+        run: |
+          python scripts/run_collector.py --once
+          python scripts/run_live_scanner.py --once
+
+      - name: Post-game backfill & CLV settlement (UTC 12:xx batch or manual backfill=true)
+        env:
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+          ODDSPAPI_API_KEY: ${{ secrets.ODDSPAPI_API_KEY }}
+          MANUAL_BACKFILL: ${{ inputs.backfill }}
+        run: |
+          UTC_HOUR=$(date -u +%H)
+          if [ "$UTC_HOUR" = "12" ] || [ "$MANUAL_BACKFILL" = "true" ]; then
+            echo "Running post-game score backfill & CLV settlement (UTC_HOUR=$UTC_HOUR, MANUAL_BACKFILL=$MANUAL_BACKFILL)..."
+            python scripts/postgame_backfill.py
+            python scripts/run_live_scanner.py --once
+          else
+            echo "Skipping post-game backfill (UTC_HOUR=$UTC_HOUR)."
+          fi
+
+      - name: Checkpoint SQLite WAL into single file & upload to Release live-db
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -c "
+          import sqlite3
+          conn = sqlite3.connect('data/nba_odds_market.db')
+          res = conn.execute('PRAGMA wal_checkpoint(TRUNCATE);').fetchall()
+          conn.close()
+          print('WAL checkpoint result:', res)
+          "
+          ls -lh data/nba_odds_market.db
+          gh release upload live-db data/nba_odds_market.db --clobber
+          echo "Uploaded updated nba_odds_market.db to Release live-db."

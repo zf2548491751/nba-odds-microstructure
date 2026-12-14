@@ -1,0 +1,32 @@
+# Python & IDE
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+.idea/
+.vscode/
+
+# Secrets & local environment
+.env
+.env.*
+
+# SQLite databases & WAL sidecars (NEVER commit binary .db into Git history!)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.db.bak*
+data/backtest_report.json
+data/kaggle_backtest_report.json
+data/oddspapi_backtest_report.json
+
+# Large raw datasets, caches, reference clones, and trained binary models
+data/raw/
+reference_repos/
+models/*.pkl
+*.log
+*.zip
+*.parquet
+*.docx
