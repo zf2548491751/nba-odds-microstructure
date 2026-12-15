@@ -210,6 +210,80 @@ def format_st_proxy_card_message(
     return title, "\n".join(lines)
 
 
+def should_send_sporttery_alert(
+    conn: sqlite3.Connection,
+    sale_date_bj: str,
+    ticket_id: str,
+) -> bool:
+    """Deduplicate Sporttery 21:42 pre-close alert strictly by ticket_id (at most once)."""
+    ensure_notification_table(conn)
+    row = conn.execute(
+        """
+        SELECT 1
+          FROM notification_log
+         WHERE match_id = ?
+           AND side = ?
+         LIMIT 1
+        """,
+        (f"SPORTTERY:{sale_date_bj}", str(ticket_id)),
+    ).fetchone()
+    return row is None
+
+
+def record_sent_sporttery_alert(
+    conn: sqlite3.Connection,
+    sale_date_bj: str,
+    ticket_id: str,
+    odds_sent: float,
+    ev_sent: float,
+) -> None:
+    record_sent_notification(
+        conn,
+        f"SPORTTERY:{sale_date_bj}",
+        str(ticket_id),
+        "sporttery",
+        odds_sent,
+        ev_sent,
+    )
+
+
+def format_sporttery_card_message(ticket: dict[str, Any]) -> tuple[str, str]:
+    """
+    Build exact 4-line plain-Chinese Sporttery 22:00 pre-close alert.
+    Only invoked for positive-EV SINGLE (>=2%) or PARLAY_2X1 (>=3%); NEVER for MIRROR_BEST_2X1.
+    """
+    ttype = str(ticket.get("ticket_type") or "SINGLE")
+    legs = ticket.get("legs") or json.loads(str(ticket.get("legs_json") or "[]"))
+    tag = "🎟️ 竞彩单固模拟" if ttype == "SINGLE" else "🎟️ 竞彩2串1模拟"
+    v_flag = ticket.get("verify_flag")
+    warn_suffix = " ⚠️请复核伤停/错盘" if v_flag else ""
+
+    leg_descs: list[str] = []
+    for lg in legs:
+        h_zh = to_chinese_team_name(str(lg["home_team"]))
+        a_zh = to_chinese_team_name(str(lg["away_team"]))
+        mtype = str(lg["market_type"])
+        side = str(lg["side"])
+        if mtype == "h2h":
+            pick = f"{h_zh}胜" if side == "home" else f"{a_zh}胜"
+        elif mtype == "spreads":
+            ln = float(lg["sporttery_line"])
+            pick = f"主{ln:+g}" if side == "home" else f"客{-ln:+g}"
+        else:
+            ln = float(lg["sporttery_line"])
+            pick = f"大分{ln:g}" if side == "over" else f"小分{ln:g}"
+        leg_descs.append(f"{a_zh}@{h_zh}({pick} @{float(lg['sporttery_odds']):.2f})")
+
+    title = f"【{tag}】{ticket.get('sale_date_bj', '')} 22:00封盘前提醒{warn_suffix}"
+    lines = [
+        f"组合：{' + '.join(leg_descs)}",
+        f"综合赔率：{float(ticket['combined_odds']):.2f}｜代理胜率 {float(ticket['combined_prob'])*100:.1f}%",
+        f"估算优势：EV {float(ticket['ticket_ev'])*100:+.2f}%{warn_suffix}",
+        f"建议注码：{float(ticket['stake_amt']):.0f} 元（2元整数倍向下取整｜独立竞彩模拟盘）",
+    ]
+    return title, "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Ultra-Simple Plain-Chinese Message Templates
 # ---------------------------------------------------------------------------

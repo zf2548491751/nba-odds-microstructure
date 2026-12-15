@@ -102,10 +102,46 @@ def _safe_float(val: Any) -> float | None:
         return None
 
 
+def _parse_single_flag(mkt_obj: dict[str, Any], pool_map: dict[str, bool], pool_code: str) -> bool:
+    """Parse Sporttery single-game (单固) availability flag from market object or poolList."""
+    if pool_code in pool_map:
+        return bool(pool_map[pool_code])
+    raw = mkt_obj.get("single")
+    if raw is None:
+        raw = mkt_obj.get("isSingle")
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in ("1", "true", "yes", "y")
+
+
+def _infer_sell_end_bj(m: dict[str, Any]) -> str:
+    """Extract official stop-sell time (Beijing) or infer standard 22:00 (Mon-Fri) / 23:00 (Sat-Sun)."""
+    for k in ("sellEndTime", "stopSellTime", "betEndTime"):
+        v = str(m.get(k) or "").strip()
+        if v:
+            return v
+    bdate = str(m.get("businessDate") or m.get("matchDate") or "").strip()[:10]
+    if bdate:
+        try:
+            dt = datetime.strptime(bdate, "%Y-%m-%d")
+            cutoff = "23:00" if dt.weekday() in (5, 6) else "22:00"
+            return f"{bdate} {cutoff}"
+        except ValueError:
+            pass
+    return ""
+
+
 def parse_sporttery_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """
     Parse official Sporttery getMatchListV1 JSON payload into standardized target-book records.
-    Extracts NBA Moneyline (mnl: 胜负) and Spread (hdc: 让分胜负).
+    Extracts NBA Moneyline (mnl: 胜负), Spread (hdc: 让分胜负), and Totals (hilo: 大小分),
+    along with per-market single_allowed (单固) flags and stop-sell cutoff time.
+
+    Convention note:
+    - Sporttery displays Away @ Home (客队在前、主队在后).
+    - hdc.goalLine is ALWAYS from the Home team perspective (e.g., -4.5 means Home gives 4.5 pts).
     """
     val = payload.get("value") or {}
     groups = val.get("matchInfoList") or []
@@ -122,22 +158,38 @@ def parse_sporttery_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
             home_canon = map_sporttery_team_to_canon(home_raw)
             away_canon = map_sporttery_team_to_canon(away_raw)
 
+            # Parse poolList single-game flags if present
+            pool_single_map: dict[str, bool] = {}
+            for p in m.get("poolList") or []:
+                pcode = str(p.get("poolCode") or "").upper()
+                if pcode:
+                    pool_single_map[pcode] = str(p.get("single", "0")).strip().lower() in ("1", "true")
+
             mnl = m.get("mnl") or {}
             hdc = m.get("hdc") or {}
+            hilo = m.get("hilo") or {}
 
             ml_home = _safe_float(mnl.get("h"))
             ml_away = _safe_float(mnl.get("a"))
             hdc_line = _safe_float(hdc.get("goalLine"))
             hdc_home = _safe_float(hdc.get("h"))
             hdc_away = _safe_float(hdc.get("a"))
+            hilo_line = _safe_float(hilo.get("goalLine"))
+            hilo_over = _safe_float(hilo.get("h"))
+            hilo_under = _safe_float(hilo.get("l") if hilo.get("l") is not None else hilo.get("a"))
 
-            if ml_home is None and hdc_home is None:
+            if ml_home is None and hdc_home is None and hilo_over is None:
                 continue
+
+            mnl_single = _parse_single_flag(mnl, pool_single_map, "MNL")
+            hdc_single = _parse_single_flag(hdc, pool_single_map, "HDC")
+            hilo_single = _parse_single_flag(hilo, pool_single_map, "HILO")
 
             records.append(
                 {
                     "sporttery_match_num": str(m.get("matchNumStr") or m.get("matchId") or ""),
                     "match_date_bj": f"{m.get('matchDate', '')} {m.get('matchTime', '')}".strip(),
+                    "sell_end_bj": _infer_sell_end_bj(m),
                     "home_team": home_canon,
                     "away_team": away_canon,
                     "home_team_zh": home_raw,
@@ -146,12 +198,72 @@ def parse_sporttery_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
                     "book_tier": "target",
                     "ml_home": ml_home,
                     "ml_away": ml_away,
+                    "mnl_single": mnl_single,
                     "hdc_line_home": hdc_line,
                     "hdc_home": hdc_home,
                     "hdc_away": hdc_away,
+                    "hdc_single": hdc_single,
+                    "hilo_line": hilo_line,
+                    "hilo_over": hilo_over,
+                    "hilo_under": hilo_under,
+                    "hilo_single": hilo_single,
+                    "single_allowed": bool(mnl_single or hdc_single or hilo_single),
                 }
             )
     return records
+
+
+def build_manual_sporttery_match(
+    *,
+    away_team: str,
+    home_team: str,
+    sale_date_bj: str,
+    sporttery_match_num: str = "MANUAL",
+    ml_home: float | None = None,
+    ml_away: float | None = None,
+    mnl_single: bool = False,
+    hdc_line_home: float | None = None,
+    hdc_home: float | None = None,
+    hdc_away: float | None = None,
+    hdc_single: bool = False,
+    hilo_line: float | None = None,
+    hilo_over: float | None = None,
+    hilo_under: float | None = None,
+    hilo_single: bool = False,
+    sell_end_bj: str = "",
+) -> dict[str, Any]:
+    """
+    Construct a canonical Sporttery NBA match record from manual UI/CLI input
+    (fallback when Sporttery gateway returns HTTP 567 / SSL block).
+
+    Explicit convention: away_team first (客队), home_team second (主队),
+    hdc_line_home is Home perspective (negative = Home favored).
+    """
+    home_canon = map_sporttery_team_to_canon(home_team)
+    away_canon = map_sporttery_team_to_canon(away_team)
+    return {
+        "sporttery_match_num": sporttery_match_num,
+        "match_date_bj": sale_date_bj,
+        "sell_end_bj": sell_end_bj or f"{sale_date_bj[:10]} 22:00",
+        "home_team": home_canon,
+        "away_team": away_canon,
+        "home_team_zh": home_team,
+        "away_team_zh": away_team,
+        "bookmaker": "sporttery",
+        "book_tier": "target",
+        "ml_home": _safe_float(ml_home),
+        "ml_away": _safe_float(ml_away),
+        "mnl_single": bool(mnl_single),
+        "hdc_line_home": _safe_float(hdc_line_home),
+        "hdc_home": _safe_float(hdc_home),
+        "hdc_away": _safe_float(hdc_away),
+        "hdc_single": bool(hdc_single),
+        "hilo_line": _safe_float(hilo_line),
+        "hilo_over": _safe_float(hilo_over),
+        "hilo_under": _safe_float(hilo_under),
+        "hilo_single": bool(hilo_single),
+        "single_allowed": bool(mnl_single or hdc_single or hilo_single),
+    }
 
 
 def evaluate_sporttery_signal(

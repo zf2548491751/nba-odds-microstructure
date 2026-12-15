@@ -12,6 +12,7 @@ STRICT ISOLATION GUARANTEE:
 """
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from datetime import datetime, timezone
@@ -107,6 +108,26 @@ CREATE TABLE IF NOT EXISTS shadow_st_proxy_ledger (
     slippage_bps       REAL,
     logged_at_utc      TEXT,
     PRIMARY KEY (match_id, market_type)
+);
+
+CREATE TABLE IF NOT EXISTS shadow_sporttery_ledger (
+    ticket_id         TEXT PRIMARY KEY,
+    sale_date_bj      TEXT NOT NULL,
+    ticket_type       TEXT NOT NULL CHECK(ticket_type IN ('SINGLE','PARLAY_2X1','MIRROR_BEST_2X1')),
+    recorded_utc      TEXT NOT NULL,
+    sell_end_bj       TEXT,
+    legs_json         TEXT NOT NULL,
+    combined_odds     REAL NOT NULL,
+    combined_prob     REAL NOT NULL,
+    ticket_ev         REAL NOT NULL,
+    verify_flag       TEXT,
+    stake_amt         REAL NOT NULL,
+    bankroll_after    REAL,
+    status            TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','WON','LOST','PUSH','VOID')),
+    pnl_amt           REAL,
+    p_close_combined  REAL,
+    clv_pct           REAL,
+    close_tier        TEXT
 );
 """
 
@@ -894,4 +915,472 @@ def export_st_proxy_review_csv(
     target.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(target, index=False, encoding="utf-8-sig")
     logger.info("Exported %d S/T proxy shadow rows to %s", len(df), target)
+    return target
+
+
+# ---------------------------------------------------------------------------
+# Isolated China Sports Lottery (竞彩篮球 22:00) Shadow Simulation Ledger
+# ---------------------------------------------------------------------------
+
+SPORTTERY_INITIAL_BANKROLL = 10000.0
+SPORTTERY_KELLY_FRACTION = 0.125
+SPORTTERY_MAX_SINGLE_PCT = 0.015       # 1.5% cap = 150 RMB on 10,000 bankroll
+SPORTTERY_MAX_LINE_DIFF = 5.5          # Widened to capture 3~5pt injury line-lag against 12.5% vig
+SPORTTERY_HIGH_EV_VERIFY_THR = 0.15    # >15% EV flagged CHECK_INJURY_OR_TYPO instead of silently dropped
+SPORTTERY_SINGLE_MIN_EV = 0.020        # Single-game (单固) threshold: >= +2.0%
+SPORTTERY_PARLAY_MIN_LEG_EV = 0.000    # 2x1 parlay leg floor: both legs >= 0.0%
+SPORTTERY_PARLAY_MIN_EV = 0.030        # 2x1 parlay combined EV: >= +3.0%
+SPORTTERY_MIRROR_STAKE = 100.0         # Daily mirror control group fixed flat stake
+
+
+def round_down_2yuan(raw_amt: float) -> int:
+    """China Sports Lottery ticket stake MUST be an integer multiple of 2 RMB, rounded DOWN."""
+    return max(2, int(float(raw_amt) // 2.0) * 2)
+
+
+def get_sporttery_bankroll(
+    conn: sqlite3.Connection,
+    initial_bankroll: float = SPORTTERY_INITIAL_BANKROLL,
+) -> float:
+    """Return isolated Sporttery virtual bankroll (ONLY SINGLE & PARLAY_2X1; excludes MIRROR control)."""
+    ensure_shadow_tables(conn)
+    row = conn.execute(
+        """
+        SELECT COALESCE(SUM(pnl_amt), 0.0) AS tot_pnl
+          FROM shadow_sporttery_ledger
+         WHERE ticket_type IN ('SINGLE', 'PARLAY_2X1')
+           AND status IN ('WON', 'LOST', 'PUSH')
+           AND pnl_amt IS NOT NULL
+        """
+    ).fetchone()
+    pnl = float(row["tot_pnl"]) if row and row["tot_pnl"] is not None else 0.0
+    return max(0.0, float(initial_bankroll) + pnl)
+
+
+def evaluate_sporttery_legs(
+    sporttery_matches: list[dict[str, Any]],
+    pin_anchors: dict[tuple[str, str], dict[str, Any]],
+    *,
+    max_line_diff: float = SPORTTERY_MAX_LINE_DIFF,
+    high_ev_verify_thr: float = SPORTTERY_HIGH_EV_VERIFY_THR,
+) -> list[dict[str, Any]]:
+    """
+    Evaluate all available Sporttery legs (mnl/hdc/hilo) against 21:40 Pinnacle main lines
+    using arbitrage-free compute_main_line_proxy_prob() up to |L_sporttery - L_pin| <= 5.5 pts.
+
+    pin_anchors key: (home_canon, away_canon) -> {
+        "match_id": str, "tipoff_utc": str,
+        "h2h": {"p_home": float},
+        "spreads": {"line": float, "p_home": float},
+        "totals": {"line": float, "p_over": float},
+    }
+    """
+    legs: list[dict[str, Any]] = []
+    for sm in sporttery_matches:
+        h_c = str(sm.get("home_team") or "")
+        a_c = str(sm.get("away_team") or "")
+        anchor = pin_anchors.get((h_c, a_c))
+        if not anchor:
+            continue
+        mid = str(anchor.get("match_id") or f"ST:{a_c}@{h_c}")
+        tip_iso = str(anchor.get("tipoff_utc") or "")
+        sell_end = str(sm.get("sell_end_bj") or "")
+
+        # 1. Moneyline (mnl)
+        if anchor.get("h2h") and sm.get("ml_home") and sm.get("ml_away"):
+            p_h = float(anchor["h2h"]["p_home"])
+            for side, pm, odds in (("home", p_h, float(sm["ml_home"])), ("away", 1.0 - p_h, float(sm["ml_away"]))):
+                ev = pm * odds - 1.0
+                legs.append(
+                    {
+                        "match_id": mid,
+                        "tipoff_utc": tip_iso,
+                        "home_team": h_c,
+                        "away_team": a_c,
+                        "sell_end_bj": sell_end,
+                        "market_type": "h2h",
+                        "side": side,
+                        "sporttery_line": None,
+                        "pin_line_2140": None,
+                        "sporttery_odds": odds,
+                        "p_proxy_2140": round(pm, 6),
+                        "leg_ev": round(ev, 6),
+                        "single_allowed": bool(sm.get("mnl_single", False)),
+                        "verify_flag": "CHECK_INJURY_OR_TYPO" if ev > high_ev_verify_thr else None,
+                    }
+                )
+
+        # 2. Spreads (hdc)
+        if anchor.get("spreads") and sm.get("hdc_line_home") is not None and sm.get("hdc_home") and sm.get("hdc_away"):
+            l_pin = float(anchor["spreads"]["line"])
+            p_pin_h = float(anchor["spreads"]["p_home"])
+            l_st = float(sm["hdc_line_home"])
+            if abs(l_st - l_pin) <= max_line_diff + 1e-6:
+                p_h = compute_main_line_proxy_prob("spreads", l_pin, p_pin_h, l_st, DEFAULT_ST_PROXY_SIGMA["spreads"])
+                for side, pm, odds in (("home", p_h, float(sm["hdc_home"])), ("away", 1.0 - p_h, float(sm["hdc_away"]))):
+                    ev = pm * odds - 1.0
+                    legs.append(
+                        {
+                            "match_id": mid,
+                            "tipoff_utc": tip_iso,
+                            "home_team": h_c,
+                            "away_team": a_c,
+                            "sell_end_bj": sell_end,
+                            "market_type": "spreads",
+                            "side": side,
+                            "sporttery_line": l_st,
+                            "pin_line_2140": l_pin,
+                            "sporttery_odds": odds,
+                            "p_proxy_2140": round(pm, 6),
+                            "leg_ev": round(ev, 6),
+                            "single_allowed": bool(sm.get("hdc_single", False)),
+                            "verify_flag": "CHECK_INJURY_OR_TYPO" if ev > high_ev_verify_thr else None,
+                        }
+                    )
+
+        # 3. Totals (hilo)
+        if anchor.get("totals") and sm.get("hilo_line") is not None and sm.get("hilo_over") and sm.get("hilo_under"):
+            l_pin = float(anchor["totals"]["line"])
+            p_pin_o = float(anchor["totals"]["p_over"])
+            l_st = float(sm["hilo_line"])
+            if abs(l_st - l_pin) <= max_line_diff + 1e-6:
+                p_o = compute_main_line_proxy_prob("totals", l_pin, p_pin_o, l_st, DEFAULT_ST_PROXY_SIGMA["totals"])
+                for side, pm, odds in (("over", p_o, float(sm["hilo_over"])), ("under", 1.0 - p_o, float(sm["hilo_under"]))):
+                    ev = pm * odds - 1.0
+                    legs.append(
+                        {
+                            "match_id": mid,
+                            "tipoff_utc": tip_iso,
+                            "home_team": h_c,
+                            "away_team": a_c,
+                            "sell_end_bj": sell_end,
+                            "market_type": "totals",
+                            "side": side,
+                            "sporttery_line": l_st,
+                            "pin_line_2140": l_pin,
+                            "sporttery_odds": odds,
+                            "p_proxy_2140": round(pm, 6),
+                            "leg_ev": round(ev, 6),
+                            "single_allowed": bool(sm.get("hilo_single", False)),
+                            "verify_flag": "CHECK_INJURY_OR_TYPO" if ev > high_ev_verify_thr else None,
+                        }
+                    )
+
+    return legs
+
+
+def record_sporttery_tickets(
+    conn: sqlite3.Connection,
+    *,
+    sale_date_bj: str,
+    evaluated_legs: list[dict[str, Any]],
+    recorded_utc: str,
+    initial_bankroll: float = SPORTTERY_INITIAL_BANKROLL,
+) -> list[dict[str, Any]]:
+    """
+    Build & persist isolated Sporttery tickets into `shadow_sporttery_ledger`:
+      1. SINGLE:          single_allowed=True & leg_ev >= +2.0% (best leg per match+market)
+      2. PARLAY_2X1:      2 distinct matches, both leg_ev >= 0.0% & combined EV >= +3.0% (best pair)
+      3. MIRROR_BEST_2X1: daily highest-EV 2x1 parlay across distinct matches (fixed 100 RMB control)
+
+    Stake rule for SINGLE & PARLAY_2X1: 1/8 Kelly capped at 1.5% of Sporttery bankroll,
+    strictly rounded DOWN to integer multiple of 2 RMB (max(2, int(raw // 2) * 2)).
+    Returns list of newly inserted ticket dicts.
+    """
+    ensure_shadow_tables(conn)
+    if not evaluated_legs:
+        return []
+
+    bankroll = get_sporttery_bankroll(conn, initial_bankroll=initial_bankroll)
+    to_insert: list[dict[str, Any]] = []
+
+    def _kelly_2yuan_stake(ev: float, odds: float) -> float:
+        full_k = ev / max(odds - 1.0, 1e-6)
+        pct = min(max(full_k * SPORTTERY_KELLY_FRACTION, 0.0), SPORTTERY_MAX_SINGLE_PCT)
+        return float(round_down_2yuan(bankroll * pct))
+
+    # 1. SINGLE tickets (best leg per match_id + market_type)
+    single_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for leg in evaluated_legs:
+        if leg["single_allowed"] and leg["leg_ev"] >= SPORTTERY_SINGLE_MIN_EV:
+            k = (leg["match_id"], leg["market_type"])
+            if k not in single_by_key or leg["leg_ev"] > single_by_key[k]["leg_ev"]:
+                single_by_key[k] = leg
+
+    for (mid, mtype), leg in single_by_key.items():
+        odds = float(leg["sporttery_odds"])
+        prob = float(leg["p_proxy_2140"])
+        ev = float(leg["leg_ev"])
+        to_insert.append(
+            {
+                "ticket_id": f"{sale_date_bj}:SINGLE:{mid}:{mtype}",
+                "sale_date_bj": sale_date_bj,
+                "ticket_type": "SINGLE",
+                "recorded_utc": recorded_utc,
+                "sell_end_bj": leg.get("sell_end_bj", ""),
+                "legs": [leg],
+                "legs_json": json.dumps([leg], ensure_ascii=False),
+                "combined_odds": round(odds, 4),
+                "combined_prob": round(prob, 6),
+                "ticket_ev": round(ev, 6),
+                "verify_flag": leg.get("verify_flag"),
+                "stake_amt": _kelly_2yuan_stake(ev, odds),
+            }
+        )
+
+    # Best leg per distinct match for 2x1 parlay construction
+    best_leg_per_match: dict[str, dict[str, Any]] = {}
+    for leg in evaluated_legs:
+        mid = leg["match_id"]
+        if mid not in best_leg_per_match or leg["leg_ev"] > best_leg_per_match[mid]["leg_ev"]:
+            best_leg_per_match[mid] = leg
+
+    match_legs = sorted(best_leg_per_match.values(), key=lambda x: x["leg_ev"], reverse=True)
+    if len(match_legs) >= 2:
+        l1, l2 = match_legs[0], match_legs[1]
+        c_odds = float(l1["sporttery_odds"]) * float(l2["sporttery_odds"])
+        c_prob = float(l1["p_proxy_2140"]) * float(l2["p_proxy_2140"])
+        c_ev = c_prob * c_odds - 1.0
+        v_flag = (
+            "CHECK_INJURY_OR_TYPO"
+            if (l1.get("verify_flag") or l2.get("verify_flag") or c_ev > SPORTTERY_HIGH_EV_VERIFY_THR)
+            else None
+        )
+        sell_end = min(x for x in (l1.get("sell_end_bj", ""), l2.get("sell_end_bj", "")) if x) if (
+            l1.get("sell_end_bj") or l2.get("sell_end_bj")
+        ) else ""
+
+        # 2. PARLAY_2X1 (both legs >= 0% & combined EV >= +3.0%)
+        if (
+            l1["leg_ev"] >= SPORTTERY_PARLAY_MIN_LEG_EV
+            and l2["leg_ev"] >= SPORTTERY_PARLAY_MIN_LEG_EV
+            and c_ev >= SPORTTERY_PARLAY_MIN_EV
+        ):
+            to_insert.append(
+                {
+                    "ticket_id": f"{sale_date_bj}:PARLAY_2X1:{l1['match_id']}+{l2['match_id']}",
+                    "sale_date_bj": sale_date_bj,
+                    "ticket_type": "PARLAY_2X1",
+                    "recorded_utc": recorded_utc,
+                    "sell_end_bj": sell_end,
+                    "legs": [l1, l2],
+                    "legs_json": json.dumps([l1, l2], ensure_ascii=False),
+                    "combined_odds": round(c_odds, 4),
+                    "combined_prob": round(c_prob, 6),
+                    "ticket_ev": round(c_ev, 6),
+                    "verify_flag": v_flag,
+                    "stake_amt": _kelly_2yuan_stake(c_ev, c_odds),
+                }
+            )
+
+        # 3. MIRROR_BEST_2X1 (daily control group, fixed 100 RMB, always silent)
+        to_insert.append(
+            {
+                "ticket_id": f"{sale_date_bj}:MIRROR_BEST_2X1",
+                "sale_date_bj": sale_date_bj,
+                "ticket_type": "MIRROR_BEST_2X1",
+                "recorded_utc": recorded_utc,
+                "sell_end_bj": sell_end,
+                "legs": [l1, l2],
+                "legs_json": json.dumps([l1, l2], ensure_ascii=False),
+                "combined_odds": round(c_odds, 4),
+                "combined_prob": round(c_prob, 6),
+                "ticket_ev": round(c_ev, 6),
+                "verify_flag": v_flag,
+                "stake_amt": SPORTTERY_MIRROR_STAKE,
+            }
+        )
+
+    inserted: list[dict[str, Any]] = []
+    with conn:
+        for t in to_insert:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO shadow_sporttery_ledger (
+                    ticket_id, sale_date_bj, ticket_type, recorded_utc, sell_end_bj,
+                    legs_json, combined_odds, combined_prob, ticket_ev, verify_flag,
+                    stake_amt, status
+                )
+                VALUES (
+                    :ticket_id, :sale_date_bj, :ticket_type, :recorded_utc, :sell_end_bj,
+                    :legs_json, :combined_odds, :combined_prob, :ticket_ev, :verify_flag,
+                    :stake_amt, 'OPEN'
+                )
+                """,
+                t,
+            )
+            if cur.rowcount > 0:
+                inserted.append(t)
+    return inserted
+
+
+def settle_sporttery_shadow_ledger(
+    conn: sqlite3.Connection,
+    *,
+    initial_bankroll: float = SPORTTERY_INITIAL_BANKROLL,
+) -> int:
+    """
+    Settle OPEN `shadow_sporttery_ledger` tickets using completed ESPN final scores in `matches`,
+    and compute true closing CLV ONLY from Pinnacle pre-game snapshots strictly AFTER recorded_utc.
+    """
+    ensure_shadow_tables(conn)
+    pending = conn.execute(
+        """
+        SELECT *
+          FROM shadow_sporttery_ledger
+         WHERE status = 'OPEN'
+         ORDER BY sale_date_bj ASC, recorded_utc ASC
+        """
+    ).fetchall()
+
+    running_bankroll = get_sporttery_bankroll(conn, initial_bankroll=initial_bankroll)
+    settled = 0
+    with conn:
+        for r in pending:
+            legs = json.loads(str(r["legs_json"]))
+            if not legs:
+                continue
+
+            leg_outcomes: list[tuple[str, float]] = []
+            all_finished = True
+            for leg in legs:
+                mrow = conn.execute(
+                    "SELECT home_score, away_score FROM matches WHERE match_id = ?",
+                    (leg["match_id"],),
+                ).fetchone()
+                if mrow is None or mrow["home_score"] is None or mrow["away_score"] is None:
+                    all_finished = False
+                    break
+                hs, aws = int(mrow["home_score"]), int(mrow["away_score"])
+                mtype = str(leg["market_type"])
+                side = str(leg["side"])
+                odds = float(leg["sporttery_odds"])
+                if mtype == "h2h":
+                    if hs == aws:
+                        leg_outcomes.append(("PUSH", 1.0))
+                    else:
+                        won = (hs > aws) if side == "home" else (aws > hs)
+                        leg_outcomes.append(("WON" if won else "LOST", odds))
+                elif mtype == "spreads":
+                    margin = (hs + float(leg["sporttery_line"])) - aws
+                    if abs(margin) < 1e-9:
+                        leg_outcomes.append(("PUSH", 1.0))
+                    else:
+                        won = (margin > 0.0) if side == "home" else (margin < 0.0)
+                        leg_outcomes.append(("WON" if won else "LOST", odds))
+                else:
+                    margin = (hs + aws) - float(leg["sporttery_line"])
+                    if abs(margin) < 1e-9:
+                        leg_outcomes.append(("PUSH", 1.0))
+                    else:
+                        won = (margin > 0.0) if side == "over" else (margin < 0.0)
+                        leg_outcomes.append(("WON" if won else "LOST", odds))
+
+            if not all_finished:
+                continue
+
+            stake = float(r["stake_amt"])
+            if any(st == "LOST" for st, _ in leg_outcomes):
+                status = "LOST"
+                pnl = -stake
+            elif all(st == "PUSH" for st, _ in leg_outcomes):
+                status = "PUSH"
+                pnl = 0.0
+            else:
+                eff_odds = 1.0
+                for st, o in leg_outcomes:
+                    eff_odds *= o if st == "WON" else 1.0
+                status = "WON"
+                pnl = round(stake * (eff_odds - 1.0), 2)
+
+            if str(r["ticket_type"]) in ("SINGLE", "PARLAY_2X1"):
+                running_bankroll = round(running_bankroll + pnl, 2)
+                b_after: float | None = running_bankroll
+            else:
+                b_after = None
+
+            # Anti-Fake-CLV Guard: require strictly later pre-game Pinnacle close for EVERY leg
+            p_close_prod = 1.0
+            all_have_close = True
+            close_tiers: list[str] = []
+            for leg in legs:
+                mtype = str(leg["market_type"])
+                side = str(leg["side"])
+                crow = conn.execute(
+                    """
+                    SELECT captured_utc, line_value, odds_home, odds_away
+                      FROM odds_snapshots
+                     WHERE match_id = ?
+                       AND market_type = ?
+                       AND bookmaker = 'pinnacle'
+                       AND is_suspended = 0
+                       AND captured_utc > ?
+                     ORDER BY mins_to_tipoff ASC, captured_utc DESC
+                     LIMIT 1
+                    """,
+                    (leg["match_id"], mtype, str(r["recorded_utc"])),
+                ).fetchone()
+                if crow is None:
+                    all_have_close = False
+                    break
+                p_first = float(devig_two_way(float(crow["odds_home"]), float(crow["odds_away"]))["p_power"])
+                if mtype == "h2h":
+                    p_leg = p_first if side == "home" else (1.0 - p_first)
+                    close_tiers.append("exact_close")
+                else:
+                    l_close = float(crow["line_value"])
+                    l_st = float(leg["sporttery_line"])
+                    if abs(l_close - l_st) < 1e-6:
+                        p_leg = p_first if side in ("home", "over") else (1.0 - p_first)
+                        close_tiers.append("exact_close")
+                    elif abs(l_close - l_st) <= SPORTTERY_MAX_LINE_DIFF + 1e-6:
+                        p_f = compute_main_line_proxy_prob(mtype, l_close, p_first, l_st, DEFAULT_ST_PROXY_SIGMA[mtype])
+                        p_leg = p_f if side in ("home", "over") else (1.0 - p_f)
+                        close_tiers.append("proxy_close")
+                    else:
+                        all_have_close = False
+                        break
+                p_close_prod *= p_leg
+
+            if all_have_close:
+                p_cl_comb: float | None = round(p_close_prod, 6)
+                clv_pct: float | None = round(p_close_prod * float(r["combined_odds"]) - 1.0, 6)
+                c_tier = "exact_close" if all(t == "exact_close" for t in close_tiers) else "proxy_close"
+            else:
+                p_cl_comb = None
+                clv_pct = None
+                c_tier = "no_closing_snapshot"
+
+            conn.execute(
+                """
+                UPDATE shadow_sporttery_ledger
+                   SET status           = ?,
+                       pnl_amt          = ?,
+                       bankroll_after   = ?,
+                       p_close_combined = ?,
+                       clv_pct          = ?,
+                       close_tier       = ?
+                 WHERE ticket_id = ?
+                """,
+                (status, pnl, b_after, p_cl_comb, clv_pct, c_tier, r["ticket_id"]),
+            )
+            settled += 1
+    logger.info("Settled %d shadow_sporttery_ledger tickets.", settled)
+    return settled
+
+
+def export_sporttery_review_csv(
+    conn: sqlite3.Connection,
+    out_path: str | Path = "data/sporttery_review_ledger.csv",
+) -> Path:
+    """Export isolated Sporttery 22:00 simulation ledger to CSV."""
+    ensure_shadow_tables(conn)
+    df = pd.read_sql_query(
+        "SELECT * FROM shadow_sporttery_ledger ORDER BY sale_date_bj DESC, ticket_type ASC",
+        conn,
+    )
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(target, index=False, encoding="utf-8-sig")
+    logger.info("Exported %d Sporttery shadow tickets to %s", len(df), target)
     return target

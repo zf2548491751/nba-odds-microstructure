@@ -37,9 +37,11 @@ from src.output.ledger_and_risk import settle_finished_bets
 from src.output.monitoring import settle_clv_for_bets
 from src.output.shadow_ledger import (
     export_daily_review_csv,
+    export_sporttery_review_csv,
     export_st_proxy_review_csv,
     set_kv_state,
     settle_shadow_ledger,
+    settle_sporttery_shadow_ledger,
     settle_st_proxy_shadow_ledger,
 )
 
@@ -135,8 +137,10 @@ def run_postgame_backfill(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, in
         clv_settled = settle_clv_for_bets(conn)
         shadow_settled = settle_shadow_ledger(conn)
         st_proxy_settled = settle_st_proxy_shadow_ledger(conn)
+        sporttery_settled = settle_sporttery_shadow_ledger(conn)
         export_daily_review_csv(conn, ROOT_DIR / "data" / "daily_review_ledger.csv")
         export_st_proxy_review_csv(conn, ROOT_DIR / "data" / "st_proxy_review_ledger.csv")
+        export_sporttery_review_csv(conn, ROOT_DIR / "data" / "sporttery_review_ledger.csv")
 
         bj_date = (now_dt + timedelta(hours=8)).strftime("%Y-%m-%d")
         set_kv_state(conn, "last_backfill_date_bj", bj_date)
@@ -158,6 +162,7 @@ def run_postgame_backfill(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, in
         "clv_settled": clv_settled,
         "shadow_settled": shadow_settled,
         "st_proxy_settled": st_proxy_settled,
+        "sporttery_settled": sporttery_settled,
     }
     logger.info("Post-game backfill complete: %s", summary)
     return summary

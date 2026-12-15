@@ -41,6 +41,7 @@ from src.input.devig import devig_two_way
 from src.input.nba_schedule_sync import to_chinese_team_name
 from src.input.odds_collector import parse_utc_iso, to_utc_iso
 from src.input.sporttery_client import (
+    build_manual_sporttery_match,
     evaluate_sporttery_signal,
     fetch_sporttery_nba_matches,
 )
@@ -54,9 +55,12 @@ from src.output.ledger_and_risk import (
 )
 from src.output.pricing_adapter import MicrostructurePricingAdapter
 from src.output.shadow_ledger import (
+    SPORTTERY_INITIAL_BANKROLL,
     ST_PROXY_INITIAL_BANKROLL,
     ensure_shadow_tables,
+    evaluate_sporttery_legs,
     log_st_proxy_slippage,
+    record_sporttery_tickets,
 )
 from src.process.microstructure import build_features
 
@@ -598,8 +602,8 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
-    # ---- 6 个核心监控页签 ----
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
+    # ---- 7 个核心监控页签 ----
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(
         [
             "⚡ 极简投注面板",
             "💰 纸面账本与 CLV",
@@ -607,6 +611,7 @@ def main() -> None:
             "🛡️ 风控铁锁与散点",
             "🧪 模型体检与回测",
             "📐 让分/大小分模拟",
+            "🎟️ 竞彩22点模拟",
         ]
     )
 
@@ -1396,6 +1401,124 @@ def main() -> None:
                         f"✅ 已记录实盘成交价 {res_slip['actual_odds']:.3f}（报警 {res_slip['odds_recorded']:.3f}｜滑点 {res_slip['slippage_bps']:+.1f} bps）"
                     )
                     st.rerun()
+
+    # =========================================================================
+    # TAB 7: 独立竞彩篮球 22:00 模拟盘与照妖镜对照（物理隔离 + 手动录入兜底）
+    # =========================================================================
+    with tab7:
+        st.markdown(
+            '<div class="tip-strip">🎟️ <b>竞彩篮球 22:00 物理隔离模拟盘</b>：独立本金 10,000 元，1/8 凯利（单票 ≤1.5% / 2元整数倍向下取整）；单固 EV≥2%、2串1 双腿≥0%且组合≥3%；每日自动记录最优 2串1 照妖镜对照（固定 100 元）。</div>',
+            unsafe_allow_html=True,
+        )
+        conn_sp = get_connection(db_path)
+        try:
+            ensure_shadow_tables(conn_sp)
+            sp_df = pd.read_sql_query(
+                "SELECT * FROM shadow_sporttery_ledger ORDER BY sale_date_bj DESC, ticket_type ASC",
+                conn_sp,
+            )
+        finally:
+            conn_sp.close()
+
+        # 指标对比卡片：真单固/2串1 vs 照妖镜对照组
+        real_df = sp_df[sp_df["ticket_type"].isin(["SINGLE", "PARLAY_2X1"])] if not sp_df.empty else pd.DataFrame()
+        mirror_df = sp_df[sp_df["ticket_type"] == "MIRROR_BEST_2X1"] if not sp_df.empty else pd.DataFrame()
+
+        r_set = real_df[real_df["status"].isin(["WON", "LOST", "PUSH"])] if not real_df.empty else pd.DataFrame()
+        r_pnl = float(r_set["pnl_amt"].fillna(0.0).sum()) if not r_set.empty else 0.0
+        r_w = int((r_set["status"] == "WON").sum()) if not r_set.empty else 0
+        r_l = int((r_set["status"] == "LOST").sum()) if not r_set.empty else 0
+        r_clv = real_df["clv_pct"].dropna() if not real_df.empty else pd.Series(dtype=float)
+
+        m_set = mirror_df[mirror_df["status"].isin(["WON", "LOST", "PUSH"])] if not mirror_df.empty else pd.DataFrame()
+        m_pnl = float(m_set["pnl_amt"].fillna(0.0).sum()) if not m_set.empty else 0.0
+        m_w = int((m_set["status"] == "WON").sum()) if not m_set.empty else 0
+        m_l = int((m_set["status"] == "LOST").sum()) if not m_set.empty else 0
+        m_clv = mirror_df["clv_pct"].dropna() if not mirror_df.empty else pd.Series(dtype=float)
+
+        c1, c2, c3, c4 = st.columns(4)
+        _kpi_card(c1, "竞彩账户净值 (单固+2串1)", f"{SPORTTERY_INITIAL_BANKROLL + r_pnl:,.0f} 元", f"{len(real_df)} 票（{r_w}胜{r_l}负｜盈亏 {r_pnl:+.0f}元）")
+        _kpi_card(c2, "竞彩有效收盘 CLV", f"{r_clv.mean()*100:+.2f}%" if not r_clv.empty else "待收盘", f"有效样本 {len(r_clv)}/{len(real_df)}")
+        _kpi_card(c3, "照妖镜 2串1 对照盈亏", f"{m_pnl:+.0f} 元", f"{len(mirror_df)} 票（{m_w}胜{m_l}负｜固定100元）")
+        _kpi_card(c4, "照妖镜有效收盘 CLV", f"{m_clv.mean()*100:+.2f}%" if not m_clv.empty else "待收盘", f"有效样本 {len(m_clv)}/{len(mirror_df)}")
+
+        if not sp_df.empty:
+            st.markdown("#### 📋 竞彩模拟票明细（含伤停复核提醒与照妖镜）")
+            t_rows = []
+            for r in sp_df.itertuples(index=False):
+                t_rows.append(
+                    {
+                        "开售日": str(r.sale_date_bj),
+                        "票型": str(r.ticket_type),
+                        "综合赔率": round(float(r.combined_odds), 3),
+                        "代理胜率(%)": round(float(r.combined_prob) * 100.0, 2),
+                        "估算EV(%)": round(float(r.ticket_ev) * 100.0, 2),
+                        "注码(元)": int(round(float(r.stake_amt))),
+                        "状态": str(r.status),
+                        "盈亏(元)": None if pd.isna(r.pnl_amt) else round(float(r.pnl_amt), 1),
+                        "有效CLV(%)": None if pd.isna(r.clv_pct) else round(float(r.clv_pct) * 100.0, 2),
+                        "复核提示": str(r.verify_flag or "—"),
+                    }
+                )
+            st.dataframe(pd.DataFrame(t_rows), width="stretch", hide_index=True)
+
+        # 手动录入兜底（应对体彩网 567/SSL 限制）
+        st.markdown("#### ✍️ 21:40 手动录入竞彩盘口比价（客队在前、主队在后、让分为主队视角）")
+        with st.form("sporttery_manual_fallback_form"):
+            sale_d = st.text_input("开售日期 (北京时间 YYYY-MM-DD)", value=datetime.now(BJ_TZ).strftime("%Y-%m-%d"))
+            mc1, mc2 = st.columns(2)
+            with mc1:
+                away_in = st.text_input("客队（体彩左侧队名，如 热火）", value="热火")
+                home_in = st.text_input("主队（体彩右侧队名，如 凯尔特人）", value="凯尔特人")
+                mkt_in = st.selectbox("玩法", options=["spreads", "totals", "h2h"], format_func=lambda x: {"spreads": "让分胜负 (HDC)", "totals": "大小分 (HILO)", "h2h": "胜负 (MNL)"}[x])
+                single_in = st.checkbox("官方开放单固 (single_allowed)", value=True)
+            with mc2:
+                st_line_in = st.number_input("体彩盘口线（主队视角让分如 -4.5，或总分如 224.5）", value=-4.5, step=0.5)
+                st_o1_in = st.number_input("体彩主胜/让主/大分赔率", min_value=1.01, max_value=30.0, value=1.80, step=0.01)
+                st_o2_in = st.number_input("体彩客胜/让客/小分赔率", min_value=1.01, max_value=30.0, value=1.75, step=0.01)
+                pin_line_in = st.number_input("Pinnacle 21:40 主线（同视角）", value=-6.5, step=0.5)
+                pin_o1_in = st.number_input("Pinnacle 主胜/让主/大分赔率", min_value=1.01, max_value=30.0, value=1.95, step=0.01)
+                pin_o2_in = st.number_input("Pinnacle 客胜/让客/小分赔率", min_value=1.01, max_value=30.0, value=1.95, step=0.01)
+
+            if st.form_submit_button("📐 折算 EV 并记入竞彩影子账本"):
+                sm = build_manual_sporttery_match(
+                    away_team=away_in,
+                    home_team=home_in,
+                    sale_date_bj=sale_d,
+                    ml_home=st_o1_in if mkt_in == "h2h" else None,
+                    ml_away=st_o2_in if mkt_in == "h2h" else None,
+                    mnl_single=single_in if mkt_in == "h2h" else False,
+                    hdc_line_home=st_line_in if mkt_in == "spreads" else None,
+                    hdc_home=st_o1_in if mkt_in == "spreads" else None,
+                    hdc_away=st_o2_in if mkt_in == "spreads" else None,
+                    hdc_single=single_in if mkt_in == "spreads" else False,
+                    hilo_line=st_line_in if mkt_in == "totals" else None,
+                    hilo_over=st_o1_in if mkt_in == "totals" else None,
+                    hilo_under=st_o2_in if mkt_in == "totals" else None,
+                    hilo_single=single_in if mkt_in == "totals" else False,
+                )
+                p1_pin = devig_two_way(pin_o1_in, pin_o2_in)["p_power"]
+                anchor_item: dict[str, Any] = {"match_id": f"MANUAL:{sale_d}:{sm['away_team']}@{sm['home_team']}", "tipoff_utc": f"{sale_d}T23:59:00Z"}
+                if mkt_in == "h2h":
+                    anchor_item["h2h"] = {"p_home": p1_pin}
+                elif mkt_in == "spreads":
+                    anchor_item["spreads"] = {"line": pin_line_in, "p_home": p1_pin}
+                else:
+                    anchor_item["totals"] = {"line": pin_line_in, "p_over": p1_pin}
+                legs_eval = evaluate_sporttery_legs([sm], {(sm["home_team"], sm["away_team"]): anchor_item})
+                c_w = get_connection(db_path)
+                try:
+                    tks = record_sporttery_tickets(
+                        c_w,
+                        sale_date_bj=sale_d,
+                        evaluated_legs=legs_eval,
+                        recorded_utc=to_utc_iso(datetime.now(timezone.utc)),
+                    )
+                finally:
+                    c_w.close()
+                best_ev_txt = ", ".join(f"{lg['side']} EV={lg['leg_ev']*100:+.2f}%{' ⚠️' if lg['verify_flag'] else ''}" for lg in legs_eval)
+                st.success(f"✅ 折算完成：{best_ev_txt}｜新写入 {len(tks)} 票到 shadow_sporttery_ledger")
+                st.rerun()
 
 
 if __name__ == "__main__":
