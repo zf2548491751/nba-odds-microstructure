@@ -171,6 +171,16 @@ def test_daily_digest_strictly_once_per_beijing_day(
         t_next = datetime(2026, 12, 16, 1, 7, 0, tzinfo=timezone.utc)
         assert maybe_send_daily_digest(conn, cfg, now_utc=t_next) is True
         assert len(sent_calls) == 2
+
+        # Day 3: heavily delayed GitHub Actions cron (12:47 BJ = 04:47 UTC) -> MUST STILL fire once
+        t_delayed = datetime(2026, 12, 17, 4, 47, 0, tzinfo=timezone.utc)
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_delayed) is True
+        assert len(sent_calls) == 3
+
+        # Day 3 later batch (20:15 BJ = 12:15 UTC) -> MUST NOT send again on same Beijing day
+        t_delayed_dup = datetime(2026, 12, 17, 12, 15, 0, tzinfo=timezone.utc)
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_delayed_dup) is False
+        assert len(sent_calls) == 3
     finally:
         conn.close()
 

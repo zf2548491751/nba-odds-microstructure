@@ -88,7 +88,7 @@
 项目托管于私有 GitHub 仓库，核心工作流定义在 `.github/workflows/nba_collector.yml`：
 
 ### 4.1 定时调度与配额控制
-- **NBA 活跃窗口**：`cron: "7,27,47 21-23,0-4 * * *"`（UTC 21:00–04:47，每 20 分钟错峰触发，每天 24 趟）。
+- **NBA 活跃窗口**：拆分标准 cron `cron: "7,27,47 21-23 * * *"` 与 `cron: "7,27,47 0-4 * * *"`（UTC 21:07–04:47，每 20 分钟错峰触发，每天 24 趟，消除区间与逗号混写隐患）。
 - **赛后结算与中盘巡检**：`cron: "15 12,17 * * *"`（UTC 12:15 赛后结算 + UTC 17:15 巡检，每天 2 趟）。
 - **手动触发**：支持 `workflow_dispatch`（可选勾选 `backfill=true` 手动触发赛后回补与备份）。
 - **并发锁**：`concurrency: { group: nba-collector-live-db, cancel-in-progress: false }`，杜绝并发写冲突。
@@ -146,6 +146,7 @@
 
 | 日期 | 版本 / Commit | 变更摘要 | 测试状态 |
 |---|---|---|---|
+| 2026-12-15 | `v2.4-cron-fix` | 拆分 `nba_collector.yml` 标准 cron（`21-23` 与 `0-4` 分列）并取消 `daily_digest.py` 早报 3 小时上界（09:00 BJ 后当日首次有效扫描即发、靠 `daily_digest_sent_date` 严格去重），防 Actions 调度延迟漏发 | 36/36 PASSED |
 | 2026-12-15 | `v2.4-docs` | 新增标准化项目交接档案 `PROJECT_CONTEXT.md` 与本地编程 AI 操作规范 `AGENTS.md` | 36/36 PASSED |
 | 2026-12-14 | `d91c344` | 新增 `collector_runs` 采集日志表，在早 9 点早报底部合并 4 行【☁️ 云端抓取体检｜过去 24 小时】及双标 `🔴` 异常预警 | 36/36 PASSED |
 | 2026-12-14 | `36a84ff` | 上线模式 2（隔离表 `shadow_daily_ledger` 三色分层复盘 + 早 9 点早报 + 5~180m 🟢 绿灯实时秒推）及 `db-backups` 14 天日备/月度永久快照 | 35/35 PASSED |

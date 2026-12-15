@@ -342,7 +342,10 @@ def maybe_send_daily_digest(
     force: bool = False,
 ) -> bool:
     """
-    Send daily digest once per Beijing day at/after daily_digest_bj_hour (default 09:00 BJ).
+    Send daily digest once per Beijing day on the first valid scan at or after
+    daily_digest_bj_hour (default 09:00 BJ / 01:00 UTC).
+    Strictly deduplicated by `daily_digest_sent_date` so GitHub Actions cron delays
+    never cause a missed digest and never cause duplicate sends.
     Returns True if sent in this call, False if skipped/already sent today.
     """
     notif_cfg = cfg.get("notifications", {})
@@ -355,7 +358,7 @@ def maybe_send_daily_digest(
     target_hour = int(notif_cfg.get("daily_digest_bj_hour", 9))
 
     if not force:
-        if now_bj.hour < target_hour or now_bj.hour >= target_hour + 3:
+        if now_bj.hour < target_hour:
             return False
         last_sent = get_kv_state(conn, "daily_digest_sent_date", "")
         if last_sent == today_bj:
