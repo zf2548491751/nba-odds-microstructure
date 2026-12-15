@@ -57,14 +57,20 @@ from src.output.notifier import (
     dispatch_mobile_push,
     format_green_card_message,
     format_risk_alert_message,
+    format_st_proxy_card_message,
     record_sent_notification,
+    record_sent_st_proxy_card,
     record_system_alert,
     send_webhook_alert,
     should_send_daily_system_alert,
     should_send_green_card,
+    should_send_st_proxy_card,
 )
 from src.output.pricing_adapter import MicrostructurePricingAdapter
-from src.output.shadow_ledger import record_shadow_tiers_for_match, record_st_proxy_shadow_for_match
+from src.output.shadow_ledger import (
+    record_shadow_tiers_for_match,
+    record_st_proxy_shadow_with_detail,
+)
 from src.process.microstructure import build_features
 
 logging.basicConfig(
@@ -214,13 +220,14 @@ def scan_once(
                 cfg=cfg,
             )
 
-            # Isolated Spreads & Totals Main-Line Proxy shadow ledger (5..30m window, Rule B 2%..12%, NO live push)
+            # Isolated Spreads & Totals Account #2 simulation ledger (5..30m window, Rule B 2%..12%)
             if 5.0 <= mtt <= 30.0:
+                st_push_enabled = bool(cfg.get("notifications", {}).get("st_proxy_realtime_push", True))
                 for st_mkt in ("spreads", "totals"):
                     df_st = snaps_clean[snaps_clean["market_type"] == st_mkt]
                     if not df_st.empty:
                         online_st = filter_latest_poll_online_quotes(df_st, tolerance_sec=120.0)
-                        record_st_proxy_shadow_for_match(
+                        st_rec = record_st_proxy_shadow_with_detail(
                             conn,
                             match_id=match_id,
                             tipoff_utc=m["tipoff_utc"],
@@ -231,6 +238,31 @@ def scan_once(
                             online_market_df=online_st,
                             market_type=st_mkt,
                         )
+                        if st_rec is not None and st_push_enabled and should_send_st_proxy_card(conn, match_id, st_mkt):
+                            st_title, st_body = format_st_proxy_card_message(
+                                market_type=st_mkt,
+                                home_team=m["home_team"],
+                                away_team=m["away_team"],
+                                side=st_rec["side"],
+                                soft_main_line=st_rec["soft_main_line"],
+                                pin_main_line=st_rec["pin_main_line"],
+                                target_book=st_rec["target_book"],
+                                mins_to_tipoff=mtt,
+                                alert_odds=st_rec["odds_recorded"],
+                                ev=st_rec["ev_recorded"],
+                                kelly_stake_amt=st_rec["kelly_stake_amt"],
+                                kelly_stake_pct=st_rec["kelly_stake_pct"],
+                            )
+                            st_push = dispatch_mobile_push(st_title, st_body, group="NBA让分大小分模拟")
+                            if st_push.get("sent"):
+                                record_sent_st_proxy_card(
+                                    conn,
+                                    match_id,
+                                    st_mkt,
+                                    st_rec["target_book"],
+                                    st_rec["odds_recorded"],
+                                    st_rec["ev_recorded"],
+                                )
 
             # Pick best available quote among ONLINE soft/target books (fallback to sharp if none online)
             online_exec = online_h2h[online_h2h["book_tier"].isin(["soft", "target"])]

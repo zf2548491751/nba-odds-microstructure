@@ -35,9 +35,18 @@ from src.input.db_manager import (
 from src.input.odds_collector import OddsCollector, to_utc_iso
 from src.output.daily_digest import build_daily_digest
 from src.output.ledger_and_risk import get_rolling_clv, get_rolling_drawdown
+from src.output.notifier import (
+    format_st_proxy_card_message,
+    record_sent_st_proxy_card,
+    should_send_st_proxy_card,
+)
 from src.output.shadow_ledger import (
     ensure_shadow_tables,
+    export_st_proxy_review_csv,
+    get_st_proxy_bankroll,
+    log_st_proxy_slippage,
     record_st_proxy_shadow_for_match,
+    record_st_proxy_shadow_with_detail,
     settle_st_proxy_shadow_ledger,
 )
 
@@ -282,10 +291,163 @@ def test_st_proxy_shadow_isolation_push_and_anti_fake_clv(tmp_path: Path) -> Non
         assert r2["close_tier"] == "exact_close"
         assert r2["clv_pct"] is not None and r2["clv_pct"] > 0.0
 
-        # Weekly digest check: includes S/T proxy summary line with valid CLV count (1/2)
+        # Weekly digest check: includes S/T proxy summary line with valid CLV count (1/2) and per-bet details
         _, body = build_daily_digest(conn, cfg, now_utc=datetime(2026, 12, 15, 11, 10, tzinfo=timezone.utc))
-        assert "让分/大小分代理影子" in body
+        assert "让分/大小分二号模拟盘" in body
         assert "1胜0负1走" in body
         assert "(1/2)" in body
+        assert "平推" in body and "凯利" in body
+        assert "➖走" in body and "✅赢" in body
+    finally:
+        conn.close()
+
+
+def test_st_proxy_migration_kelly_caps_push_dedup_csv_and_slippage(tmp_path: Path) -> None:
+    """Verify backward-compatible ALTER TABLE migration, Account #2 Kelly caps, push dedup, CSV export & slippage."""
+    db_file = tmp_path / "legacy_st_shadow.db"
+    init_db(db_file)
+    conn = get_connection(db_file)
+    try:
+        # 1) Create LEGACY shadow_st_proxy_ledger WITHOUT new Kelly/slippage columns & insert an old row
+        conn.execute(
+            """
+            CREATE TABLE shadow_st_proxy_ledger (
+                match_id           TEXT NOT NULL,
+                market_type        TEXT NOT NULL,
+                tipoff_utc         TEXT NOT NULL,
+                recorded_utc       TEXT NOT NULL,
+                entry_captured_utc TEXT NOT NULL,
+                mins_to_tipoff     REAL NOT NULL,
+                home_team          TEXT NOT NULL,
+                away_team          TEXT NOT NULL,
+                pin_main_line      REAL NOT NULL,
+                soft_main_line     REAL NOT NULL,
+                side               TEXT NOT NULL,
+                target_book        TEXT NOT NULL,
+                p_proxy            REAL NOT NULL,
+                sigma_used         REAL NOT NULL,
+                odds_recorded      REAL NOT NULL,
+                ev_recorded        REAL NOT NULL,
+                stake_amt          REAL NOT NULL,
+                status             TEXT NOT NULL DEFAULT 'OPEN',
+                pnl_amt            REAL,
+                p_close_devig      REAL,
+                clv_pct            REAL,
+                close_tier         TEXT,
+                PRIMARY KEY (match_id, market_type)
+            );
+            """
+        )
+        conn.commit()
+
+        # Migration MUST add all 7 new columns cleanly without dropping existing table
+        ensure_shadow_tables(conn)
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(shadow_st_proxy_ledger)").fetchall()}
+        for req_col in (
+            "kelly_stake_pct",
+            "kelly_stake_amt",
+            "kelly_pnl_amt",
+            "bankroll_after",
+            "actual_odds",
+            "slippage_bps",
+            "logged_at_utc",
+        ):
+            assert req_col in cols
+
+        # 2) Account #2 daily Kelly cap (<= 8.0%) & single cap (<= 1.5%) across 12 matches on same UTC day
+        tip_iso = "2026-12-16T02:00:00Z"
+        entry_iso = "2026-12-16T01:45:00Z"
+        kelly_stakes = []
+        for idx in range(12):
+            mid = f"cap_m_{idx}"
+            upsert_match(
+                conn,
+                {
+                    "match_id": mid,
+                    "league": "basketball_nba",
+                    "season": "2026-27",
+                    "tipoff_utc": tip_iso,
+                    "home_team": "Boston Celtics",
+                    "away_team": "Miami Heat",
+                },
+            )
+            df_snap = pd.DataFrame(
+                [
+                    {
+                        "captured_utc": entry_iso,
+                        "bookmaker": "pinnacle",
+                        "book_tier": "sharp",
+                        "line_value": -5.5,
+                        "odds_home": 1.95,
+                        "odds_away": 1.95,
+                    },
+                    {
+                        "captured_utc": entry_iso,
+                        "bookmaker": "unibet",
+                        "book_tier": "soft",
+                        "line_value": -4.0,
+                        "odds_home": 1.95,
+                        "odds_away": 1.95,
+                    },
+                ]
+            )
+            rec = record_st_proxy_shadow_with_detail(
+                conn,
+                match_id=mid,
+                tipoff_utc=tip_iso,
+                recorded_utc=entry_iso,
+                mins_to_tipoff=15.0,
+                home_team="Boston Celtics",
+                away_team="Miami Heat",
+                online_market_df=df_snap,
+                market_type="spreads",
+            )
+            assert rec is not None
+            assert rec["kelly_stake_pct"] <= 0.015 + 1e-9
+            kelly_stakes.append(rec["kelly_stake_amt"])
+
+        # 12 matches * ~78元 would exceed 900元, MUST be hard-capped at 8.0% (= 800.0 on 10,000 bankroll)
+        assert sum(kelly_stakes) <= 800.0 + 1e-6
+        assert kelly_stakes[-1] == pytest.approx(0.0, abs=1e-6)  # 12th bet clamped to 0.0 after 8% cap hit
+
+        # 3) Dedicated realtime push template & (match_id, market_type) dedup
+        title, body = format_st_proxy_card_message(
+            market_type="spreads",
+            home_team="Boston Celtics",
+            away_team="Miami Heat",
+            side="home",
+            soft_main_line=-4.0,
+            pin_main_line=-5.5,
+            target_book="unibet",
+            mins_to_tipoff=15.0,
+            alert_odds=1.95,
+            ev=0.045,
+            kelly_stake_amt=150.0,
+            kelly_stake_pct=0.015,
+        )
+        assert "📐 让分模拟" in title
+        assert len(body.splitlines()) == 4
+        assert should_send_st_proxy_card(conn, "cap_m_0", "spreads") is True
+        record_sent_st_proxy_card(conn, "cap_m_0", "spreads", "unibet", 1.95, 0.045)
+        assert should_send_st_proxy_card(conn, "cap_m_0", "spreads") is False
+        assert should_send_st_proxy_card(conn, "cap_m_0", "totals") is True  # Different market allowed
+
+        # 4) Slippage logging & CSV export
+        slip = log_st_proxy_slippage(conn, "cap_m_0", "spreads", 1.91)
+        assert slip["actual_odds"] == pytest.approx(1.91)
+        assert slip["slippage_bps"] > 0.0
+
+        csv_out = export_st_proxy_review_csv(conn, tmp_path / "st_review.csv")
+        assert csv_out.exists()
+        df_csv = pd.read_csv(csv_out)
+        assert len(df_csv) == 12
+        assert "kelly_stake_amt" in df_csv.columns and "slippage_bps" in df_csv.columns
+
+        # 5) Settlement updates Account #2 bankroll independently of H2H paper_ledger
+        update_match_result(conn, "cap_m_0", 120, 105)
+        conn.commit()
+        assert settle_st_proxy_shadow_ledger(conn) == 1
+        assert get_st_proxy_bankroll(conn) > 10000.0
+        assert conn.execute("SELECT COUNT(*) FROM paper_ledger").fetchone()[0] == 0
     finally:
         conn.close()

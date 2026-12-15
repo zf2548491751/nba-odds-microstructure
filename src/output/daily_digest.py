@@ -57,19 +57,55 @@ def _format_tier_summary(df: pd.DataFrame, tier: str) -> str:
 
 def _format_st_proxy_summary(df: pd.DataFrame) -> str:
     if df.empty:
-        return "  📐 让分/大小分代理影子：0 单"
+        return "  📐 让分/大小分二号模拟盘：0 单"
     settled = df[df["status"].isin(["WON", "LOST", "PUSH"])]
     wins = int((settled["status"] == "WON").sum())
     losses = int((settled["status"] == "LOST").sum())
     pushes = int((settled["status"] == "PUSH").sum())
-    pnl = float(settled["pnl_amt"].fillna(0.0).sum()) if not settled.empty else 0.0
+    flat_pnl = float(settled["pnl_amt"].fillna(0.0).sum()) if not settled.empty else 0.0
+    kelly_pnl = (
+        float(settled["kelly_pnl_amt"].fillna(0.0).sum())
+        if (not settled.empty and "kelly_pnl_amt" in settled.columns)
+        else 0.0
+    )
     valid_clv = df["clv_pct"].dropna()
     n_clv = int(len(valid_clv))
     if n_clv > 0:
         clv_txt = f"有效CLV {valid_clv.mean()*100:+.2f}%({n_clv}/{len(df)})"
     else:
         clv_txt = f"有效CLV 无独立收盘(0/{len(df)})"
-    return f"  📐 让分/大小分代理影子：{len(df)} 单（{wins}胜{losses}负{pushes}走｜虚拟盈亏 {pnl:+.0f} 元｜{clv_txt}）"
+    return (
+        f"  📐 让分/大小分二号模拟盘：{len(df)} 单（{wins}胜{losses}负{pushes}走｜"
+        f"平推 {flat_pnl:+.0f}元 / 凯利 {kelly_pnl:+.0f}元｜{clv_txt}）"
+    )
+
+
+def _format_st_proxy_details(df: pd.DataFrame, max_rows: int = 5) -> list[str]:
+    """Expand up to max_rows settled S/T simulation bets; returns empty list if none settled."""
+    if df.empty:
+        return []
+    settled = df[df["status"].isin(["WON", "LOST", "PUSH"])].copy()
+    if settled.empty:
+        return []
+    settled = settled.sort_values("tipoff_utc", ascending=False).head(max_rows)
+    out: list[str] = []
+    for r in settled.itertuples(index=False):
+        h_zh = to_chinese_team_name(str(r.home_team))
+        a_zh = to_chinese_team_name(str(r.away_team))
+        mtype = str(r.market_type)
+        side = str(r.side)
+        line = float(r.soft_main_line)
+        if mtype == "spreads":
+            pick = f"让分主{line:+g}" if side == "home" else f"让分客{-line:+g}"
+        else:
+            pick = f"大分{line:g}" if side == "over" else f"小分{line:g}"
+        st_tag = {"WON": "✅赢", "LOST": "❌输", "PUSH": "➖走"}.get(str(r.status), str(r.status))
+        k_pnl = float(getattr(r, "kelly_pnl_amt", 0.0) or 0.0)
+        f_pnl = float(getattr(r, "pnl_amt", 0.0) or 0.0)
+        out.append(
+            f"    · {a_zh}@{h_zh}｜{pick} @{float(r.odds_recorded):.2f}｜{st_tag}｜平推{f_pnl:+.0f}/凯利{k_pnl:+.0f}元"
+        )
+    return out
 
 
 def compute_collector_health_24h(
@@ -334,6 +370,7 @@ def build_daily_digest(
     body_lines.append(_format_tier_summary(review_df, "BLUE"))
     body_lines.append(_format_tier_summary(review_df, "PURPLE"))
     body_lines.append(_format_st_proxy_summary(st_proxy_review))
+    body_lines.extend(_format_st_proxy_details(st_proxy_review, max_rows=5))
     risk_txt = "🔴熔断" if is_halted else "🟢NORMAL"
     body_lines.append(
         f"  累计绿灯：{cg_w}胜{cg_l}负（{cg_pnl:+.0f}元）｜风控：{risk_txt}｜API余量：{api_rem_str}"

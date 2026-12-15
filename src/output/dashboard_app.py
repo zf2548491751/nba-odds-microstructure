@@ -53,7 +53,11 @@ from src.output.ledger_and_risk import (
     record_prediction_and_paper_bet,
 )
 from src.output.pricing_adapter import MicrostructurePricingAdapter
-from src.output.shadow_ledger import ensure_shadow_tables
+from src.output.shadow_ledger import (
+    ST_PROXY_INITIAL_BANKROLL,
+    ensure_shadow_tables,
+    log_st_proxy_slippage,
+)
 from src.process.microstructure import build_features
 
 BJ_TZ = timezone(timedelta(hours=8))
@@ -594,14 +598,15 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
-    # ---- 5 个核心监控页签 ----
-    tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    # ---- 6 个核心监控页签 ----
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
         [
             "⚡ 极简投注面板",
             "💰 纸面账本与 CLV",
             "🎨 分层复盘（🟢绿 / 🔵蓝 / 🟣紫）",
             "🛡️ 风控铁锁与散点",
             "🧪 模型体检与回测",
+            "📐 让分/大小分模拟",
         ]
     )
 
@@ -1229,6 +1234,168 @@ def main() -> None:
             '<div class="tip-strip">💡 PSI &lt; 0.10 稳定；0.10~0.25 轻度变化；&gt; 0.25 自动触发重训告警。</div>',
             unsafe_allow_html=True,
         )
+
+    # =========================================================================
+    # TAB 6: 独立二号模拟盘（📐 让分 / 大小分纯主盘代理 + 一键记录实盘滑点）
+    # =========================================================================
+    with tab6:
+        st.markdown(
+            '<div class="tip-strip">📐 <b>独立二号模拟盘（物理隔离）</b>：初始虚拟本金 10,000 元，1/8 凯利（单场 ≤1.5% / 单日 ≤8.0%）+ 平推 100 元对照；100% 与 H2H 主账本和熔断器隔离。</div>',
+            unsafe_allow_html=True,
+        )
+        conn_st = get_connection(db_path)
+        try:
+            ensure_shadow_tables(conn_st)
+            st_df = pd.read_sql_query(
+                """
+                SELECT s.*, m.home_score, m.away_score
+                  FROM shadow_st_proxy_ledger s
+                  LEFT JOIN matches m ON s.match_id = m.match_id
+                 ORDER BY s.tipoff_utc DESC, s.market_type ASC
+                """,
+                conn_st,
+            )
+        finally:
+            conn_st.close()
+
+        if st_df.empty:
+            st.info("暂无让分/大小分二号模拟盘记录。系统在开赛前 5~30 分钟自动扫描并记录符合 Rule B（代理 EV 2%~12%）的在线软盘机会。")
+        else:
+            settled_st = st_df[st_df["status"].isin(["WON", "LOST", "PUSH"])].copy()
+            wins_st = int((settled_st["status"] == "WON").sum())
+            losses_st = int((settled_st["status"] == "LOST").sum())
+            pushes_st = int((settled_st["status"] == "PUSH").sum())
+            non_push_st = wins_st + losses_st
+            hit_rate_st = (wins_st / non_push_st * 100.0) if non_push_st > 0 else 0.0
+
+            flat_stake_tot = float(settled_st["stake_amt"].fillna(0.0).sum()) if not settled_st.empty else 0.0
+            flat_pnl_tot = float(settled_st["pnl_amt"].fillna(0.0).sum()) if not settled_st.empty else 0.0
+            flat_roi_st = (flat_pnl_tot / flat_stake_tot * 100.0) if flat_stake_tot > 0 else 0.0
+
+            kelly_pnl_tot = (
+                float(settled_st["kelly_pnl_amt"].fillna(0.0).sum())
+                if (not settled_st.empty and "kelly_pnl_amt" in settled_st.columns)
+                else 0.0
+            )
+            kelly_equity = ST_PROXY_INITIAL_BANKROLL + kelly_pnl_tot
+            kelly_ret_pct = (kelly_pnl_tot / ST_PROXY_INITIAL_BANKROLL) * 100.0
+
+            valid_clv_st = st_df["clv_pct"].dropna()
+            clv_label = (
+                f"{valid_clv_st.mean()*100:+.2f}%"
+                if not valid_clv_st.empty
+                else "无独立收盘"
+            )
+            clv_sub = f"有效样本 {len(valid_clv_st)}/{len(st_df)}（防单快照假CLV）"
+
+            k1, k2, k3, k4, k5 = st.columns(5)
+            _kpi_card(k1, "总模拟单数", f"{len(st_df)} 单", f"{wins_st}胜 {losses_st}负 {pushes_st}走")
+            _kpi_card(k2, "非走盘胜率", f"{hit_rate_st:.1f}%", f"已决胜负 {non_push_st} 场")
+            _kpi_card(k3, "平推 ROI (100元/单)", f"{flat_roi_st:+.2f}%", f"平推盈亏 {flat_pnl_tot:+.0f} 元")
+            _kpi_card(k4, "1/8 凯利净值", f"{kelly_equity:,.1f} 元", f"累计收益 {kelly_ret_pct:+.2f}%")
+            _kpi_card(k5, "有效收盘 CLV", clv_label, clv_sub)
+
+            # 1/8 凯利资金净值曲线
+            st.markdown("#### 📈 二号账户 1/8 凯利资金净值曲线")
+            curve_src = settled_st.sort_values(["tipoff_utc", "recorded_utc"]).copy()
+            if not curve_src.empty:
+                curve_pts = [{"序号": 0, "净值(元)": ST_PROXY_INITIAL_BANKROLL, "状态": "初始"}]
+                eq_run = ST_PROXY_INITIAL_BANKROLL
+                for idx_c, row_c in enumerate(curve_src.itertuples(index=False), 1):
+                    kp = float(getattr(row_c, "kelly_pnl_amt", 0.0) or 0.0)
+                    eq_run = round(eq_run + kp, 2)
+                    curve_pts.append({"序号": idx_c, "净值(元)": eq_run, "状态": str(row_c.status)})
+                cdf = pd.DataFrame(curve_pts)
+                chart = (
+                    alt.Chart(cdf)
+                    .mark_line(point=True, color="#2563eb", strokeWidth=2.5)
+                    .encode(
+                        x=alt.X("序号:Q", title="已结算单序号"),
+                        y=alt.Y("净值(元):Q", title="二号账户净值 (元)", scale=alt.Scale(zero=False)),
+                        tooltip=["序号", "净值(元)", "状态"],
+                    )
+                    .properties(height=280)
+                )
+                st.altair_chart(chart, width="stretch")
+            else:
+                st.info("暂无已结算注单，赛后回补完成将自动绘制二号账户资金曲线。")
+
+            # 逐笔模拟单明细表
+            st.markdown("#### 📋 逐笔模拟单明细（含平推 / 凯利 / CLV / 实盘滑点）")
+            disp_rows = []
+            for r in st_df.itertuples(index=False):
+                h_zh = to_chinese_team_name(str(r.home_team))
+                a_zh = to_chinese_team_name(str(r.away_team))
+                mtype = str(r.market_type)
+                side = str(r.side)
+                line = float(r.soft_main_line)
+                if mtype == "spreads":
+                    mkt_zh = "让分"
+                    dir_zh = f"主 {line:+g}" if side == "home" else f"客 {-line:+g}"
+                else:
+                    mkt_zh = "大小分"
+                    dir_zh = f"大分 {line:g}" if side == "over" else f"小分 {line:g}"
+                disp_rows.append(
+                    {
+                        "开赛(UTC)": str(r.tipoff_utc)[:16].replace("T", " "),
+                        "对阵": f"{a_zh} @ {h_zh}",
+                        "玩法": mkt_zh,
+                        "方向与盘口": dir_zh,
+                        "目标软盘": str(r.target_book).upper(),
+                        "报警赔率": round(float(r.odds_recorded), 3),
+                        "代理EV(%)": round(float(r.ev_recorded) * 100.0, 2),
+                        "凯利注码(元)": round(float(getattr(r, "kelly_stake_amt", 0.0) or 0.0), 1),
+                        "状态": str(r.status),
+                        "平推盈亏": None if pd.isna(r.pnl_amt) else round(float(r.pnl_amt), 1),
+                        "凯利盈亏": None if pd.isna(getattr(r, "kelly_pnl_amt", np.nan)) else round(float(r.kelly_pnl_amt), 1),
+                        "有效CLV(%)": None if pd.isna(r.clv_pct) else round(float(r.clv_pct) * 100.0, 2),
+                        "收盘层级": str(r.close_tier or "待结算"),
+                        "实盘赔率": None if pd.isna(getattr(r, "actual_odds", np.nan)) else round(float(r.actual_odds), 3),
+                        "滑点(bps)": None if pd.isna(getattr(r, "slippage_bps", np.nan)) else round(float(r.slippage_bps), 1),
+                    }
+                )
+            st.dataframe(pd.DataFrame(disp_rows), width="stretch", hide_index=True)
+
+            # 一键记录实盘滑点
+            st.markdown("#### ✍️ 一键记录实盘滑点（核对软盘 App 真实成交价）")
+            options = [
+                (
+                    f"{str(r.tipoff_utc)[:10]} | {to_chinese_team_name(str(r.away_team))}@{to_chinese_team_name(str(r.home_team))} | "
+                    f"{'让分' if r.market_type == 'spreads' else '大小分'} ({r.side} {float(r.soft_main_line):+g}) | "
+                    f"{str(r.target_book).upper()} @{float(r.odds_recorded):.2f}",
+                    str(r.match_id),
+                    str(r.market_type),
+                    float(r.odds_recorded),
+                )
+                for r in st_df.head(30).itertuples(index=False)
+            ]
+            with st.form("st_proxy_slippage_form"):
+                sel_idx = st.selectbox(
+                    "选择要回填实盘成交价的模拟单",
+                    options=list(range(len(options))),
+                    format_func=lambda idx: options[idx][0],
+                )
+                default_odds = options[sel_idx][3]
+                act_odds_in = st.number_input(
+                    "软盘 App 实际可成交赔率（欧赔）",
+                    min_value=1.01,
+                    max_value=20.00,
+                    value=float(default_odds),
+                    step=0.01,
+                    format="%.3f",
+                )
+                submitted_slip = st.form_submit_button("💾 一键回写实盘滑点")
+                if submitted_slip:
+                    _, mid_sel, mtype_sel, _ = options[sel_idx]
+                    c_wr = get_connection(db_path)
+                    try:
+                        res_slip = log_st_proxy_slippage(c_wr, mid_sel, mtype_sel, float(act_odds_in))
+                    finally:
+                        c_wr.close()
+                    st.success(
+                        f"✅ 已记录实盘成交价 {res_slip['actual_odds']:.3f}（报警 {res_slip['odds_recorded']:.3f}｜滑点 {res_slip['slippage_bps']:+.1f} bps）"
+                    )
+                    st.rerun()
 
 
 if __name__ == "__main__":

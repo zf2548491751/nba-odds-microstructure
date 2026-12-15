@@ -130,6 +130,86 @@ def record_system_alert(conn: sqlite3.Connection, alert_key: str) -> None:
     record_sent_notification(conn, f"SYS_ALERT:{alert_key}", "system", "system", 0.0, 0.0)
 
 
+def should_send_st_proxy_card(
+    conn: sqlite3.Connection,
+    match_id: str,
+    market_type: str,
+) -> bool:
+    """Strictly deduplicate Account #2 spreads/totals push by (match_id, market_type): at most once."""
+    ensure_notification_table(conn)
+    row = conn.execute(
+        """
+        SELECT 1
+          FROM notification_log
+         WHERE match_id = ?
+           AND side = ?
+         LIMIT 1
+        """,
+        (f"ST_PROXY:{match_id}", str(market_type).lower()),
+    ).fetchone()
+    return row is None
+
+
+def record_sent_st_proxy_card(
+    conn: sqlite3.Connection,
+    match_id: str,
+    market_type: str,
+    bookmaker: str,
+    odds_sent: float,
+    ev_sent: float,
+) -> None:
+    record_sent_notification(
+        conn,
+        f"ST_PROXY:{match_id}",
+        str(market_type).lower(),
+        bookmaker.lower(),
+        odds_sent,
+        ev_sent,
+    )
+
+
+def format_st_proxy_card_message(
+    *,
+    market_type: str,
+    home_team: str,
+    away_team: str,
+    side: str,
+    soft_main_line: float,
+    pin_main_line: float,
+    target_book: str,
+    mins_to_tipoff: float,
+    alert_odds: float,
+    ev: float,
+    kelly_stake_amt: float,
+    kelly_stake_pct: float,
+) -> tuple[str, str]:
+    """
+    Build exact 4-line plain-Chinese Account #2 (Spreads/Totals Proxy) simulation alert.
+    Clearly distinguished from H2H 🟢 Green Card by 【📐 让分模拟】 / 【📐 大小分模拟】 prefix.
+    """
+    home_zh = to_chinese_team_name(home_team)
+    away_zh = to_chinese_team_name(away_team)
+    mins_int = max(1, int(round(float(mins_to_tipoff))))
+    if market_type == "spreads":
+        tag = "📐 让分模拟"
+        if side == "home":
+            pick_desc = f"主队 {home_zh} {soft_main_line:+g}"
+        else:
+            pick_desc = f"客队 {away_zh} {-soft_main_line:+g}"
+    else:
+        tag = "📐 大小分模拟"
+        pick_desc = f"全场{'大分' if side == 'over' else '小分'} {soft_main_line:g}"
+
+    title = f"【{tag}】{away_zh} @ {home_zh}｜{pick_desc} @{target_book.upper()}"
+    lines = [
+        f"比赛：{away_zh} @ {home_zh}（距开赛 {mins_int} 分钟｜二号模拟盘）",
+        f"方向：{pick_desc}（Pinnacle主线 {pin_main_line:+g}）",
+        f"平台：{target_book.upper()} 赔率 {alert_odds:.2f}（代理EV {ev*100:+.2f}%）",
+        f"注码：1/8凯利 {kelly_stake_amt:,.0f} 元（{kelly_stake_pct*100:.2f}%）｜平推对照 100 元",
+    ]
+    return title, "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Ultra-Simple Plain-Chinese Message Templates
 # ---------------------------------------------------------------------------

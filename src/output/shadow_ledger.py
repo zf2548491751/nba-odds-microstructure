@@ -94,18 +94,52 @@ CREATE TABLE IF NOT EXISTS shadow_st_proxy_ledger (
     odds_recorded      REAL NOT NULL,
     ev_recorded        REAL NOT NULL,
     stake_amt          REAL NOT NULL,
+    kelly_stake_pct    REAL NOT NULL DEFAULT 0.0,
+    kelly_stake_amt    REAL NOT NULL DEFAULT 0.0,
     status             TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','WON','LOST','PUSH','VOID')),
     pnl_amt            REAL,
+    kelly_pnl_amt      REAL,
+    bankroll_after     REAL,
     p_close_devig      REAL,
     clv_pct            REAL,
     close_tier         TEXT,
+    actual_odds        REAL,
+    slippage_bps       REAL,
+    logged_at_utc      TEXT,
     PRIMARY KEY (match_id, market_type)
 );
 """
 
+ST_PROXY_INITIAL_BANKROLL = 10000.0
+ST_PROXY_KELLY_FRACTION = 0.125
+ST_PROXY_MAX_SINGLE_PCT = 0.015
+ST_PROXY_MAX_DAILY_PCT = 0.080
+
+_ST_PROXY_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
+    ("kelly_stake_pct", "REAL NOT NULL DEFAULT 0.0"),
+    ("kelly_stake_amt", "REAL NOT NULL DEFAULT 0.0"),
+    ("kelly_pnl_amt", "REAL"),
+    ("bankroll_after", "REAL"),
+    ("actual_odds", "REAL"),
+    ("slippage_bps", "REAL"),
+    ("logged_at_utc", "TEXT"),
+)
+
+
+def _migrate_st_proxy_columns(conn: sqlite3.Connection) -> None:
+    """Backward-compatible SQLite migration: add missing columns without touching existing rows."""
+    existing = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(shadow_st_proxy_ledger);").fetchall()
+    }
+    for col_name, col_def in _ST_PROXY_MIGRATION_COLS:
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE shadow_st_proxy_ledger ADD COLUMN {col_name} {col_def};")
+
 
 def ensure_shadow_tables(conn: sqlite3.Connection) -> None:
     conn.executescript(SHADOW_DDL)
+    _migrate_st_proxy_columns(conn)
     conn.commit()
 
 
@@ -496,7 +530,47 @@ def compute_main_line_proxy_prob(
     return _st_cond_win_prob(mu, sig, t_soft, soft_is_int)
 
 
-def record_st_proxy_shadow_for_match(
+def get_st_proxy_bankroll(
+    conn: sqlite3.Connection,
+    initial_bankroll: float = ST_PROXY_INITIAL_BANKROLL,
+) -> float:
+    """Return Account #2 isolated virtual bankroll (initial 10,000 + settled Kelly PnL)."""
+    ensure_shadow_tables(conn)
+    row = conn.execute(
+        """
+        SELECT COALESCE(SUM(kelly_pnl_amt), 0.0) AS tot_pnl
+          FROM shadow_st_proxy_ledger
+         WHERE status IN ('WON', 'LOST', 'PUSH')
+           AND kelly_pnl_amt IS NOT NULL
+        """
+    ).fetchone()
+    pnl = float(row["tot_pnl"]) if row and row["tot_pnl"] is not None else 0.0
+    return max(0.0, float(initial_bankroll) + pnl)
+
+
+def get_st_proxy_daily_exposure_pct(
+    conn: sqlite3.Connection,
+    utc_date_str: str,
+    bankroll: float,
+) -> float:
+    """Return Account #2 total Kelly stake percentage already committed on UTC date YYYY-MM-DD."""
+    ensure_shadow_tables(conn)
+    if bankroll <= 1e-9:
+        return 1.0
+    row = conn.execute(
+        """
+        SELECT COALESCE(SUM(kelly_stake_amt), 0.0) AS day_stake
+          FROM shadow_st_proxy_ledger
+         WHERE recorded_utc LIKE ?
+           AND status != 'VOID'
+        """,
+        (f"{utc_date_str[:10]}%",),
+    ).fetchone()
+    day_stake = float(row["day_stake"]) if row and row["day_stake"] is not None else 0.0
+    return float(day_stake / bankroll)
+
+
+def record_st_proxy_shadow_with_detail(
     conn: sqlite3.Connection,
     *,
     match_id: str,
@@ -512,29 +586,34 @@ def record_st_proxy_shadow_for_match(
     max_odds: float = 3.00,
     max_line_diff: float = 2.0,
     flat_stake: float = 100.0,
-) -> bool:
+    initial_bankroll: float = ST_PROXY_INITIAL_BANKROLL,
+    kelly_fraction: float = ST_PROXY_KELLY_FRACTION,
+    max_single_pct: float = ST_PROXY_MAX_SINGLE_PCT,
+    max_daily_pct: float = ST_PROXY_MAX_DAILY_PCT,
+) -> dict[str, Any] | None:
     """
-    Record at most ONE virtual shadow bet per (match_id, market_type) in `shadow_st_proxy_ledger`
+    Record at most ONE virtual simulation bet per (match_id, market_type) in `shadow_st_proxy_ledger`
     using the T-15m Main-Line-Only Proxy (Rule B: EV 2%..12%, odds <= 3.00, |L_soft - L_pin| <= 2.0).
 
-    STRICT ISOLATION: NEVER writes to paper_ledger, NEVER pushes realtime alerts, NEVER affects H2H breakers.
+    Tracks BOTH flat stake (100) and isolated Account #2 1/8 Kelly stake (single <=1.5%, daily <=8.0%).
+    STRICT ISOLATION: NEVER writes to paper_ledger, NEVER affects H2H circuit breakers.
+    Returns the newly inserted record dict if inserted, else None.
     """
     if market_type not in ("spreads", "totals"):
-        return False
+        return None
     if not (5.0 <= mins_to_tipoff <= 30.0):
-        return False
+        return None
     if online_market_df is None or online_market_df.empty:
-        return False
+        return None
 
     ensure_shadow_tables(conn)
     df_valid = online_market_df[online_market_df["line_value"].notna()].copy()
     if df_valid.empty:
-        return False
+        return None
 
     pin_df = df_valid[df_valid["bookmaker"] == "pinnacle"]
     if pin_df.empty:
-        return False
-    # Pick most balanced online Pinnacle main line
+        return None
     pin_df = pin_df.assign(_bal=(pin_df["odds_home"] - pin_df["odds_away"]).abs())
     pin_row = pin_df.sort_values(["_bal", "captured_utc"], ascending=[True, False]).iloc[0]
     l_pin = float(pin_row["line_value"])
@@ -543,7 +622,7 @@ def record_st_proxy_shadow_for_match(
 
     soft_df = df_valid[df_valid["book_tier"] == "soft"]
     if soft_df.empty:
-        return False
+        return None
 
     sigma_used = float(DEFAULT_ST_PROXY_SIGMA[market_type])
     side_names = ("home", "away") if market_type == "spreads" else ("over", "under")
@@ -563,7 +642,11 @@ def record_st_proxy_shadow_for_match(
         o_second = float(s_row["odds_away"])
         s_cap_ts = pd.Timestamp(s_row["captured_utc"])
         entry_cap_ts = max(pin_cap_ts, s_cap_ts)
-        entry_cap_iso = entry_cap_ts.tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ") if entry_cap_ts.tzinfo else entry_cap_ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+        entry_cap_iso = (
+            entry_cap_ts.tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+            if entry_cap_ts.tzinfo
+            else entry_cap_ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
 
         for sname, pm, o_exec in ((side_names[0], p_first, o_first), (side_names[1], p_second, o_second)):
             ev = pm * o_exec - 1.0
@@ -590,7 +673,17 @@ def record_st_proxy_shadow_for_match(
                 }
 
     if best_cand is None:
-        return False
+        return None
+
+    # Compute Account #2 isolated 1/8 Kelly stake with single <=1.5% & daily <=8.0% caps
+    acct2_bankroll = get_st_proxy_bankroll(conn, initial_bankroll=initial_bankroll)
+    day_used_pct = get_st_proxy_daily_exposure_pct(conn, recorded_utc[:10], acct2_bankroll)
+    rem_daily_pct = max(0.0, float(max_daily_pct) - day_used_pct)
+    full_k = best_cand["ev_recorded"] / max(best_cand["odds_recorded"] - 1.0, 1e-6)
+    k_pct = min(max(full_k * float(kelly_fraction), 0.0), float(max_single_pct), rem_daily_pct)
+    k_amt = round(acct2_bankroll * k_pct, 2)
+    best_cand["kelly_stake_pct"] = float(k_pct)
+    best_cand["kelly_stake_amt"] = float(k_amt)
 
     with conn:
         cur = conn.execute(
@@ -599,27 +692,79 @@ def record_st_proxy_shadow_for_match(
                 match_id, market_type, tipoff_utc, recorded_utc, entry_captured_utc,
                 mins_to_tipoff, home_team, away_team, pin_main_line, soft_main_line,
                 side, target_book, p_proxy, sigma_used, odds_recorded, ev_recorded,
-                stake_amt, status
+                stake_amt, kelly_stake_pct, kelly_stake_amt, status
             )
             VALUES (
                 :match_id, :market_type, :tipoff_utc, :recorded_utc, :entry_captured_utc,
                 :mins_to_tipoff, :home_team, :away_team, :pin_main_line, :soft_main_line,
                 :side, :target_book, :p_proxy, :sigma_used, :odds_recorded, :ev_recorded,
-                :stake_amt, 'OPEN'
+                :stake_amt, :kelly_stake_pct, :kelly_stake_amt, 'OPEN'
             )
             """,
             best_cand,
         )
-    return cur.rowcount > 0
+    return best_cand if cur.rowcount > 0 else None
 
 
-def settle_st_proxy_shadow_ledger(conn: sqlite3.Connection) -> int:
+def record_st_proxy_shadow_for_match(
+    conn: sqlite3.Connection,
+    **kwargs: Any,
+) -> bool:
+    """Boolean wrapper around record_st_proxy_shadow_with_detail() for backward compatibility."""
+    return record_st_proxy_shadow_with_detail(conn, **kwargs) is not None
+
+
+def log_st_proxy_slippage(
+    conn: sqlite3.Connection,
+    match_id: str,
+    market_type: str,
+    actual_odds: float,
+) -> dict[str, float]:
+    """
+    Record user-observed live fill odds on Account #2 and compute slippage in basis points:
+        slippage_bps = (odds_recorded - actual_odds) / odds_recorded * 10000
+    """
+    ensure_shadow_tables(conn)
+    row = conn.execute(
+        """
+        SELECT odds_recorded
+          FROM shadow_st_proxy_ledger
+         WHERE match_id = ? AND market_type = ?
+        """,
+        (match_id, market_type),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"shadow_st_proxy_ledger row not found: ({match_id}, {market_type})")
+    o_rec = float(row["odds_recorded"])
+    o_act = float(actual_odds)
+    slip_bps = float((o_rec - o_act) / max(o_rec, 1e-9) * 10000.0)
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with conn:
+        conn.execute(
+            """
+            UPDATE shadow_st_proxy_ledger
+               SET actual_odds   = ?,
+                   slippage_bps  = ?,
+                   logged_at_utc = ?
+             WHERE match_id = ? AND market_type = ?
+            """,
+            (o_act, slip_bps, now_iso, match_id, market_type),
+        )
+    return {"odds_recorded": o_rec, "actual_odds": o_act, "slippage_bps": round(slip_bps, 2)}
+
+
+def settle_st_proxy_shadow_ledger(
+    conn: sqlite3.Connection,
+    *,
+    initial_bankroll: float = ST_PROXY_INITIAL_BANKROLL,
+) -> int:
     """
     Settle OPEN `shadow_st_proxy_ledger` rows against completed NBA final scores.
 
     CRITICAL INTEGRITY RULES:
-    1. Integer-line Push settles as status='PUSH', pnl_amt=0.0 (refund).
-    2. Anti-Fake-CLV Guard: ONLY computes CLV when a pre-game Pinnacle snapshot exists
+    1. Integer-line Push settles as status='PUSH', pnl_amt=0.0, kelly_pnl_amt=0.0 (refund).
+    2. Updates both flat PnL and Account #2 compounding 1/8 Kelly PnL & bankroll_after.
+    3. Anti-Fake-CLV Guard: ONLY computes CLV when a pre-game Pinnacle snapshot exists
        with captured_utc STRICTLY LATER than entry_captured_utc (`captured_utc > entry_captured_utc`).
        If no later closing snapshot exists, forces p_close_devig=NULL, clv_pct=NULL,
        close_tier='single_snapshot_no_close' (NEVER self-validates entry snapshot as close!).
@@ -633,9 +778,11 @@ def settle_st_proxy_shadow_ledger(conn: sqlite3.Connection) -> int:
          WHERE s.status = 'OPEN'
            AND m.home_score IS NOT NULL
            AND m.away_score IS NOT NULL
+         ORDER BY s.tipoff_utc ASC, s.recorded_utc ASC
         """
     ).fetchall()
 
+    running_bankroll = get_st_proxy_bankroll(conn, initial_bankroll=initial_bankroll)
     settled = 0
     with conn:
         for r in pending:
@@ -645,6 +792,7 @@ def settle_st_proxy_shadow_ledger(conn: sqlite3.Connection) -> int:
             hs = int(r["home_score"])
             aws = int(r["away_score"])
             stake = float(r["stake_amt"])
+            k_stake = float(r["kelly_stake_amt"] or 0.0)
             odds = float(r["odds_recorded"])
             sigma_used = float(r["sigma_used"])
 
@@ -658,10 +806,14 @@ def settle_st_proxy_shadow_ledger(conn: sqlite3.Connection) -> int:
             if abs(margin) < 1e-9:
                 status = "PUSH"
                 pnl = 0.0
+                k_pnl = 0.0
             else:
                 won = (margin > 0.0) if is_first else (margin < 0.0)
                 status = "WON" if won else "LOST"
                 pnl = stake * (odds - 1.0) if won else -stake
+                k_pnl = k_stake * (odds - 1.0) if won else -k_stake
+
+            running_bankroll = round(running_bankroll + k_pnl, 2)
 
             # Anti-Fake-CLV Guard: require Pinnacle snapshot STRICTLY AFTER entry_captured_utc
             close_row = conn.execute(
@@ -704,15 +856,42 @@ def settle_st_proxy_shadow_ledger(conn: sqlite3.Connection) -> int:
             conn.execute(
                 """
                 UPDATE shadow_st_proxy_ledger
-                   SET status        = ?,
-                       pnl_amt       = ?,
-                       p_close_devig = ?,
-                       clv_pct       = ?,
-                       close_tier    = ?
+                   SET status         = ?,
+                       pnl_amt        = ?,
+                       kelly_pnl_amt  = ?,
+                       bankroll_after = ?,
+                       p_close_devig  = ?,
+                       clv_pct        = ?,
+                       close_tier     = ?
                  WHERE match_id = ? AND market_type = ?
                 """,
-                (status, pnl, p_close_side, clv_pct, close_tier, r["match_id"], mtype),
+                (status, pnl, round(k_pnl, 2), running_bankroll, p_close_side, clv_pct, close_tier, r["match_id"], mtype),
             )
             settled += 1
-    logger.info("Settled %d shadow_st_proxy_ledger rows.", settled)
+    logger.info("Settled %d shadow_st_proxy_ledger rows (Account #2 bankroll=%.2f).", settled, running_bankroll)
     return settled
+
+
+def export_st_proxy_review_csv(
+    conn: sqlite3.Connection,
+    out_path: str | Path = "data/st_proxy_review_ledger.csv",
+) -> Path:
+    """Export isolated Account #2 (spreads/totals proxy) ledger to CSV for post-game review."""
+    ensure_shadow_tables(conn)
+    df = pd.read_sql_query(
+        """
+        SELECT s.*, m.home_score, m.away_score
+          FROM shadow_st_proxy_ledger s
+          LEFT JOIN matches m ON s.match_id = m.match_id
+         ORDER BY s.tipoff_utc DESC, s.market_type ASC
+        """,
+        conn,
+    )
+    if not df.empty:
+        df["home_team_zh"] = df["home_team"].apply(to_chinese_team_name)
+        df["away_team_zh"] = df["away_team"].apply(to_chinese_team_name)
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(target, index=False, encoding="utf-8-sig")
+    logger.info("Exported %d S/T proxy shadow rows to %s", len(df), target)
+    return target
