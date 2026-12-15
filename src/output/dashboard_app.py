@@ -602,17 +602,17 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
-    # ---- 8 个核心监控页签 ----
-    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs(
+    # ---- 8 个核心监控页签（模拟预测靠前，风控铁锁与回测体检置后） ----
+    tab1, tab8, tab6, tab7, tab2, tab3, tab4, tab5 = st.tabs(
         [
             "⚡ 极简投注面板",
+            "🏀 趣味交叉预测",
+            "📐 让分/大小分模拟",
+            "🎟️ 竞彩22点模拟",
             "💰 纸面账本与 CLV",
             "🎨 分层复盘（🟢绿 / 🔵蓝 / 🟣紫）",
             "🛡️ 风控铁锁与散点",
             "🧪 模型体检与回测",
-            "📐 让分/大小分模拟",
-            "🎟️ 竞彩22点模拟",
-            "🏀 趣味交叉预测",
         ]
     )
 
@@ -1522,150 +1522,351 @@ def main() -> None:
                 st.rerun()
 
     # =========================================================================
-    # TAB 8: 🏀 趣味交叉预测（纯比分/赛程简易三模型 + 物理隔离娱乐模拟盘，零微信推送）
+    # TAB 8: 🏀 趣味交叉预测（每日 22:00 实时预测 + 累积复盘 + 957 场历史基准折叠）
     # =========================================================================
     with tab8:
         st.markdown(
-            "### 🏀 趣味交叉预测（A/B/C 三模型对比 + 融合模型 D｜物理隔离娱乐盘）\n"
+            "### 🏀 趣味交叉预测（每日 22:00 封盘实时预测 + 次日累积复盘｜物理隔离娱乐盘）\n"
             "<span style='color:#64748b;font-size:13px'>"
-            "零额外付费接口、零微信/Bark 打扰推送；独立读取沙盒报告 <code>experiments/simple_ensemble_predictor/outputs/</code>，"
+            "零额外付费接口、零微信/Bark 打扰推送；独立读写沙盒库 "
+            "<code>experiments/simple_ensemble_predictor/outputs/entertainment_sandbox.db</code>，"
             "与主账本 <code>paper_ledger</code> 及实盘风控 100% 物理隔离。"
             "</span>",
             unsafe_allow_html=True,
         )
 
         ent_dir = ROOT_DIR / "experiments" / "simple_ensemble_predictor" / "outputs"
+        sb_db_path = ent_dir / "entertainment_sandbox.db"
+        live_sum_path = ent_dir / "live_daily_summary.json"
         ent_json_path = ent_dir / "entertainment_report.json"
         ent_latest_csv = ent_dir / "match_predictions_latest.csv"
         ent_ledger_csv = ent_dir / "entertainment_ledger.csv"
 
-        if not ent_json_path.exists():
+        # 顶部一键刷新与结算按钮
+        btn_col1, btn_col2 = st.columns([2, 3])
+        with btn_col1:
+            if st.button("🔄 刷新今日 22:00 封盘预测 & 结算昨日赛果", type="primary", use_container_width=True):
+                with st.spinner("正在执行历史热身、对齐当日 22:00 赛程并结算昨日完赛场次..."):
+                    try:
+                        from experiments.simple_ensemble_predictor.daily_live_runner import run_daily_live_pipeline
+
+                        run_res = run_daily_live_pipeline()
+                        st.success(
+                            f"✅ 完成（{run_res['sale_date_bj']}）：当日赛程 {run_res['slate_count']} 场"
+                            f"（来源：{run_res['slate_source']}）｜新增 {run_res['upsert_stats']['inserted']} / "
+                            f"更新 {run_res['upsert_stats']['updated']} / 22:00冻结跳过 {run_res['upsert_stats']['frozen_skipped']}｜"
+                            f"新结算昨日预测 {run_res['newly_settled_predictions']} 场"
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"运行每日实时预测失败：{exc}")
+        with btn_col2:
+            st.caption(
+                "📌 22:00 BJ 前重跑可更新最新体彩/盘口与预测；超过 22:00 BJ 自动冻结已生成的封盘前记录，防事后篡改。"
+            )
+
+        # 读取沙盒实时表
+        live_pred_df = pd.DataFrame()
+        live_led_df = pd.DataFrame()
+        if sb_db_path.exists():
+            try:
+                c_sb = sqlite3.connect(f"file:{sb_db_path.as_posix()}?mode=ro", uri=True)
+                try:
+                    sb_tables = {r[0] for r in c_sb.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    if "live_daily_predictions" in sb_tables:
+                        live_pred_df = pd.read_sql_query(
+                            "SELECT * FROM live_daily_predictions ORDER BY sale_date_bj DESC, pred_id ASC",
+                            c_sb,
+                        )
+                    if "live_daily_ledger" in sb_tables:
+                        live_led_df = pd.read_sql_query(
+                            "SELECT * FROM live_daily_ledger ORDER BY sale_date_bj ASC, bet_id ASC",
+                            c_sb,
+                        )
+                finally:
+                    c_sb.close()
+            except Exception as exc:
+                st.warning(f"读取沙盒实时库提示：{exc}")
+
+        # ---------------------------------------------------------------------
+        # 板块一：今日 22:00 封盘前实时预测（对齐竞彩）
+        # ---------------------------------------------------------------------
+        st.markdown("---")
+        st.markdown("#### 🎯 板块一：今日 22:00 封盘前实时预测（对齐竞彩）")
+
+        if live_pred_df.empty:
             st.info(
-                "📂 尚未检测到趣味交叉预测的本地沙盒报告。\n\n"
-                "请在终端运行以下命令生成 957 场历史交叉对比与娱乐模拟复盘（0 外部 API 消耗）：\n"
-                "```powershell\n"
-                "& 'E:\\conda_envs\\aedrl\\python.exe' experiments/simple_ensemble_predictor/entertainment_pipeline.py\n"
-                "```"
+                "📭 尚未生成每日实时预测。请点击上方 **【🔄 刷新今日 22:00 封盘预测 & 结算昨日赛果】** 按钮，"
+                "或在终端运行：`& 'E:\\conda_envs\\aedrl\\python.exe' experiments/simple_ensemble_predictor/daily_live_runner.py`"
             )
         else:
+            latest_sale_date = str(live_pred_df["sale_date_bj"].iloc[0])
+            today_preds = live_pred_df[live_pred_df["sale_date_bj"] == latest_sale_date].copy()
+            today_leds = live_led_df[live_led_df["sale_date_bj"] == latest_sale_date].copy() if not live_led_df.empty else pd.DataFrame()
+
+            st.caption(
+                f"当前展示销售日：**{latest_sale_date} (北京)** ｜共 **{len(today_preds)}** 场｜"
+                f"盘口来源：`{', '.join(sorted(set(today_preds['odds_source'].astype(str))))}`"
+            )
+
+            live_rows = []
+            for r in today_preds.itertuples(index=False):
+                a_zh = to_chinese_team_name(str(r.away_team))
+                h_zh = to_chinese_team_name(str(r.home_team))
+                single_tag = "🟢 可单固" if int(r.single_allowed) == 1 else "🔗 仅串关/参考"
+                if int(r.frozen_pre_2200) == 1:
+                    time_tag = f"🔒 22:00前冻结 ({str(r.predicted_at_bj)[11:16]})"
+                elif int(r.is_pre_2200_bj) == 1:
+                    time_tag = f"🟢 22:00前有效 ({str(r.predicted_at_bj)[11:16]})"
+                else:
+                    time_tag = f"⚠️ 22:00后补录 ({str(r.predicted_at_bj)[11:16]})"
+                sp_l = f"{float(r.line_spreads):+.1f}" if pd.notna(r.line_spreads) else "—"
+                tot_l = f"{float(r.line_totals):.1f}" if pd.notna(r.line_totals) else "—"
+                live_rows.append(
+                    {
+                        "对阵 (客 @ 主)": f"{a_zh} @ {h_zh}",
+                        "竞彩状态": single_tag,
+                        "封盘时效": time_tag,
+                        "独赢 A/B/C/D 主胜率": f"{r.p_h2h_A*100:.0f}% / {r.p_h2h_B*100:.0f}% / {r.p_h2h_C*100:.0f}% / {r.p_h2h_D*100:.0f}%",
+                        "独赢共识": "🟢 3/3" if int(r.consensus_h2h) == 3 else "🟡 2/1",
+                        "让分线 / A·B·C·D分差": f"{sp_l} ｜ {r.margin_A:+.1f} / {r.margin_B:+.1f} / {r.margin_C:+.1f} / {r.margin_D:+.1f}",
+                        "让分共识": "🟢 3/3" if int(r.consensus_spreads) == 3 else "🟡 2/1",
+                        "总分线 / A·B·C·D总分": f"{tot_l} ｜ {r.total_A:.0f} / {r.total_B:.0f} / {r.total_C:.0f} / {r.total_D:.0f}",
+                        "大小共识": "🟢 3/3" if int(r.consensus_totals) == 3 else "🟡 2/1",
+                    }
+                )
+            st.dataframe(pd.DataFrame(live_rows), width="stretch", hide_index=True)
+
+            # 大白话归因卡片
+            st.markdown("##### 💬 今日大白话归因卡片")
+            for r in today_preds.itertuples(index=False):
+                a_zh = to_chinese_team_name(str(r.away_team))
+                h_zh = to_chinese_team_name(str(r.home_team))
+                badge = "🟢 3/3全票" if int(r.consensus_h2h) == 3 else "🟡 2/1分歧"
+                st.markdown(f"- **{a_zh} @ {h_zh}**（{badge}）：{r.summary_zh}")
+
+            # 今日模拟投注明细
+            if not today_leds.empty:
+                st.markdown("##### 🧾 今日实时娱乐模拟注单（独立 ¥10,000 本金｜平推 ¥100/单）")
+                led_disp = pd.DataFrame(
+                    {
+                        "策略": today_leds["strategy"].map({"CONSENSUS_3OF3": "⭐ 策略1: 3/3全票精选", "MODEL_D_MAIN": "📌 策略2: 模型D主推"}),
+                        "对阵 (客 @ 主)": today_leds.apply(lambda x: f"{to_chinese_team_name(x['away_team'])} @ {to_chinese_team_name(x['home_team'])}", axis=1),
+                        "玩法": today_leds["market_type"].map({"h2h": "独赢", "spreads": "让分", "totals": "大小分"}),
+                        "方向": today_leds["side"],
+                        "盘口线": today_leds["line_value"].apply(lambda v: f"{v:+.1f}" if pd.notna(v) else "—"),
+                        "参考赔率": today_leds["odds"].round(2),
+                        "模型D概率": (today_leds["model_d_prob"] * 100).round(1).astype(str) + "%",
+                        "状态": today_leds["status"],
+                        "盈亏(¥)": today_leds["pnl_amt"].round(2),
+                    }
+                )
+                st.dataframe(led_disp, width="stretch", hide_index=True)
+
+        # ---------------------------------------------------------------------
+        # 板块二：实时预测累积复盘总结
+        # ---------------------------------------------------------------------
+        st.markdown("---")
+        st.markdown("#### 📊 板块二：实时预测累积复盘总结（上线以来每日真实追踪）")
+
+        live_sum = None
+        if live_sum_path.exists():
             try:
-                ent_rep = json.loads(ent_json_path.read_text(encoding="utf-8"))
-            except Exception as exc:
-                st.error(f"读取娱乐报告失败：{exc}")
-                ent_rep = None
+                live_sum = json.loads(live_sum_path.read_text(encoding="utf-8"))
+            except Exception:
+                live_sum = None
 
-            if ent_rep:
-                ent_led_sum = ent_rep.get("entertainment_ledger_summary", {})
-                s1 = ent_led_sum.get("CONSENSUS_3OF3", {})
-                s2 = ent_led_sum.get("MODEL_D_MAIN", {})
-                c3_stats = ent_rep.get("consensus_3of3_stats", {})
+        if not live_sum or int(live_sum.get("settled_live_predictions", 0)) == 0:
+            pending_cnt = int(live_sum.get("pending_live_predictions", 0)) if live_sum else 0
+            st.info(
+                f"⏳ 实时预测累积复盘尚在等待首日比赛完赛结算（当前已记录待开赛预测：**{pending_cnt}** 场）。"
+                "次日赛后点击上方刷新按钮（或自动运行 `postgame_backfill.py`）后，此处将自动呈现实时龙虎榜与净值曲线。"
+            )
+        else:
+            ls_led = live_sum.get("live_ledger_summary", {})
+            ls1 = ls_led.get("CONSENSUS_3OF3", {})
+            ls2 = ls_led.get("MODEL_D_MAIN", {})
+            lc3 = live_sum.get("consensus_3of3_stats", {}).get("h2h", {})
 
-                k1, k2, k3, k4 = st.columns(4)
-                _kpi_card(
-                    k1,
-                    "样本外检验场次 (OOS)",
-                    f"{ent_rep.get('oos_games', 0)} 场",
-                    f"全量 {ent_rep.get('total_matches', 0)} 场（前 {ent_rep.get('warmup_games', 150)} 场预热）",
-                )
-                _kpi_card(
-                    k2,
-                    "策略1：3/3 全票精选净值",
-                    f"¥{s1.get('final_bankroll', 10000.0):,.0f}",
-                    f"{s1.get('n_bets', 0)}单｜胜率 {s1.get('hit_rate_ex_push', 0.0)*100:.1f}%｜ROI {s1.get('flat_roi', 0.0)*100:+.2f}%",
-                )
-                _kpi_card(
-                    k3,
-                    "策略2：模型D全赛程主推净值",
-                    f"¥{s2.get('final_bankroll', 10000.0):,.0f}",
-                    f"{s2.get('n_bets', 0)}单｜胜率 {s2.get('hit_rate_ex_push', 0.0)*100:.1f}%｜ROI {s2.get('flat_roi', 0.0)*100:+.2f}%",
-                )
-                h2h_c3 = c3_stats.get("h2h", {})
-                _kpi_card(
-                    k4,
-                    "独赢 3/3 全票一致命中率",
-                    f"{h2h_c3.get('hit_rate_3of3', 0.0)*100:.1f}%",
-                    f"共 {h2h_c3.get('n_unanimous_3of3', 0)} 场（占比 {h2h_c3.get('share_of_games', 0.0)*100:.1f}%）",
-                )
+            lk1, lk2, lk3, lk4 = st.columns(4)
+            _kpi_card(
+                lk1,
+                "实时累积已结算场次",
+                f"{live_sum.get('settled_live_predictions', 0)} 场",
+                f"总追踪 {live_sum.get('total_live_predictions', 0)} 场（待赛 {live_sum.get('pending_live_predictions', 0)} 场）",
+            )
+            _kpi_card(
+                lk2,
+                "实时策略1：3/3全票净值",
+                f"¥{ls1.get('final_bankroll', 10000.0):,.0f}",
+                f"{ls1.get('n_bets', 0)}单｜累计 {ls1.get('total_pnl', 0.0):+,.0f}｜ROI {ls1.get('flat_roi', 0.0)*100:+.2f}%",
+            )
+            _kpi_card(
+                lk3,
+                "实时策略2：模型D主推净值",
+                f"¥{ls2.get('final_bankroll', 10000.0):,.0f}",
+                f"{ls2.get('n_bets', 0)}单｜累计 {ls2.get('total_pnl', 0.0):+,.0f}｜ROI {ls2.get('flat_roi', 0.0)*100:+.2f}%",
+            )
+            h2h_c3_r = lc3.get("hit_rate_3of3")
+            _kpi_card(
+                lk4,
+                "实时独赢 3/3 全票命中率",
+                f"{h2h_c3_r*100:.1f}%" if h2h_c3_r is not None else "—",
+                f"命中 {lc3.get('n_correct_3of3', 0)} / {lc3.get('n_unanimous_3of3', 0)} 场",
+            )
 
-                # 1. 历史猜对率排行榜（A vs B vs C vs D vs Pinnacle）
-                st.markdown("#### 🏆 历史猜对率排行榜（模型 A vs B vs C vs D vs Pinnacle 基准）")
-                lb_data = ent_rep.get("leaderboard", {})
-                mkt_names = {"h2h": "独赢 (H2H)", "spreads": "让分 (Spreads)", "totals": "大小分 (Totals)"}
-                lb_rows = []
-                for mkt_k in ("h2h", "spreads", "totals"):
-                    mb = lb_data.get(mkt_k, {})
-                    c3m = c3_stats.get(mkt_k, {})
-                    if not mb:
-                        continue
-                    lb_rows.append(
-                        {
-                            "玩法赛道": mkt_names[mkt_k],
-                            "模型A (进阶Elo+体能)": f"{mb.get('A', {}).get('accuracy', 0)*100:.1f}%",
-                            "模型B (主客拆分+节奏)": f"{mb.get('B', {}).get('accuracy', 0)*100:.1f}%",
-                            "模型C (SOS毕达+波动率)": f"{mb.get('C', {}).get('accuracy', 0)*100:.1f}%",
-                            "模型D (融合模型)": f"{mb.get('D', {}).get('accuracy', 0)*100:.1f}%",
-                            "Pinnacle 市场基准": f"{mb.get('sharp', {}).get('accuracy', 0)*100:.1f}%",
-                            "3/3全票命中率": f"{c3m.get('hit_rate_3of3', 0)*100:.1f}% ({c3m.get('n_unanimous_3of3', 0)}场)",
-                        }
+            # 实时累积龙虎榜
+            st.markdown("##### 🏆 实时累积猜对率龙虎榜（模型 A vs B vs C vs D）")
+            l_lb = live_sum.get("leaderboard", {})
+            l_c3 = live_sum.get("consensus_3of3_stats", {})
+            mkt_names = {"h2h": "独赢 (H2H)", "spreads": "让分 (Spreads)", "totals": "大小分 (Totals)"}
+            l_rows = []
+            for mkt_k in ("h2h", "spreads", "totals"):
+                mb = l_lb.get(mkt_k, {})
+                c3m = l_c3.get(mkt_k, {})
+                def _fmt_acc(d: dict[str, Any]) -> str:
+                    return f"{d['accuracy']*100:.1f}% ({d['n_correct']}/{d['n_non_push']})" if d.get("accuracy") is not None else "—"
+                c3_s = f"{c3m['hit_rate_3of3']*100:.1f}% ({c3m['n_correct_3of3']}/{c3m['n_unanimous_3of3']})" if c3m.get("hit_rate_3of3") is not None else "—"
+                l_rows.append(
+                    {
+                        "玩法赛道": mkt_names[mkt_k],
+                        "模型A (进阶Elo+体能)": _fmt_acc(mb.get("A", {})),
+                        "模型B (主客拆分+节奏)": _fmt_acc(mb.get("B", {})),
+                        "模型C (SOS毕达+波动率)": _fmt_acc(mb.get("C", {})),
+                        "模型D (融合模型)": _fmt_acc(mb.get("D", {})),
+                        "3/3全票命中率": c3_s,
+                    }
+                )
+            st.dataframe(pd.DataFrame(l_rows), width="stretch", hide_index=True)
+
+            # 实时盈亏曲线
+            if not live_led_df.empty:
+                l_set = live_led_df[live_led_df["status"].isin(["WON", "LOST", "PUSH"])].copy()
+                if not l_set.empty:
+                    l_set["策略"] = l_set["strategy"].map(
+                        {"CONSENSUS_3OF3": "策略1: 3/3全票精选", "MODEL_D_MAIN": "策略2: 模型D综合主推"}
+                    ).fillna(l_set["strategy"])
+                    l_set["序号"] = l_set.groupby("策略").cumcount() + 1
+                    l_chart = (
+                        alt.Chart(l_set)
+                        .mark_line(point=True, strokeWidth=2.3)
+                        .encode(
+                            x=alt.X("序号:Q", title="实时已结算模拟注单序号"),
+                            y=alt.Y("bankroll_after:Q", title="实时娱乐净值 (¥)", scale=alt.Scale(zero=False)),
+                            color=alt.Color("策略:N", title="策略"),
+                            tooltip=["sale_date_bj", "策略", "market_type", "side", "odds", "status", "pnl_amt", "bankroll_after"],
+                        )
+                        .properties(height=240)
                     )
-                if lb_rows:
-                    st.dataframe(pd.DataFrame(lb_rows), width="stretch", hide_index=True)
+                    base_rule = alt.Chart(pd.DataFrame({"y": [10000.0]})).mark_rule(strokeDash=[5, 5], color="#94a3b8").encode(y="y:Q")
+                    st.altair_chart(l_chart + base_rule, width="stretch")
 
-                # 2. 娱乐模拟账本净值曲线（策略1 vs 策略2）
-                if ent_ledger_csv.exists():
-                    st.markdown("#### 📈 娱乐模拟账户净值曲线（初始本金 ¥10,000，平推 ¥100/单，Push 退本计 0）")
-                    ent_led_df = pd.read_csv(ent_ledger_csv)
-                    ent_settled = ent_led_df[ent_led_df["status"].isin(["WON", "LOST", "PUSH"])].copy()
-                    if not ent_settled.empty:
-                        ent_settled["策略"] = ent_settled["strategy"].map(
+            # 逐场已结算历史明细表
+            settled_preds = live_pred_df[live_pred_df["status"] == "SETTLED"].copy()
+            if not settled_preds.empty:
+                st.markdown("##### 📋 已结算实时预测历史明细")
+                st.dataframe(
+                    pd.DataFrame(
+                        {
+                            "销售日(北京)": settled_preds["sale_date_bj"],
+                            "对阵 (客 @ 主)": settled_preds.apply(lambda x: f"{to_chinese_team_name(x['away_team'])} @ {to_chinese_team_name(x['home_team'])}", axis=1),
+                            "终场比分": settled_preds.apply(lambda x: f"{int(x['away_score'])}-{int(x['home_score'])}", axis=1),
+                            "22:00前预测": settled_preds["is_pre_2200_bj"].map({1: "✅ 是", 0: "⚠️ 否"}),
+                            "独赢D主胜率": (settled_preds["p_h2h_D"] * 100).round(1).astype(str) + "%",
+                            "让分线 / D分差": settled_preds.apply(lambda x: f"{x['line_spreads']:+.1f} / {x['margin_D']:+.1f}" if pd.notna(x["line_spreads"]) else f"— / {x['margin_D']:+.1f}", axis=1),
+                            "总分线 / D总分": settled_preds.apply(lambda x: f"{x['line_totals']:.1f} / {x['total_D']:.1f}" if pd.notna(x["line_totals"]) else f"— / {x['total_D']:.1f}", axis=1),
+                        }
+                    ).head(50),
+                    width="stretch",
+                    hide_index=True,
+                )
+
+        # ---------------------------------------------------------------------
+        # 底部折叠区：957 场历史回测基准（静态参考，与实时复盘严格分开）
+        # ---------------------------------------------------------------------
+        st.markdown("---")
+        with st.expander("📚 957 场历史回测基准（静态参考，与上方实时累积复盘严格分开）", expanded=False):
+            if not ent_json_path.exists():
+                st.info(
+                    "尚未检测到 957 场历史回测静态报告。可在终端运行：\n"
+                    "`& 'E:\\conda_envs\\aedrl\\python.exe' experiments/simple_ensemble_predictor/entertainment_pipeline.py`"
+                )
+            else:
+                try:
+                    ent_rep = json.loads(ent_json_path.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    st.error(f"读取历史回测报告失败：{exc}")
+                    ent_rep = None
+
+                if ent_rep:
+                    ent_led_sum = ent_rep.get("entertainment_ledger_summary", {})
+                    s1 = ent_led_sum.get("CONSENSUS_3OF3", {})
+                    s2 = ent_led_sum.get("MODEL_D_MAIN", {})
+                    c3_stats = ent_rep.get("consensus_3of3_stats", {})
+
+                    k1, k2, k3, k4 = st.columns(4)
+                    _kpi_card(k1, "历史 OOS 检验场次", f"{ent_rep.get('oos_games', 0)} 场", f"全量 {ent_rep.get('total_matches', 0)} 场")
+                    _kpi_card(k2, "历史策略1：3/3精选净值", f"¥{s1.get('final_bankroll', 10000.0):,.0f}", f"{s1.get('n_bets', 0)}单｜ROI {s1.get('flat_roi', 0.0)*100:+.2f}%")
+                    _kpi_card(k3, "历史策略2：模型D主推净值", f"¥{s2.get('final_bankroll', 10000.0):,.0f}", f"{s2.get('n_bets', 0)}单｜ROI {s2.get('flat_roi', 0.0)*100:+.2f}%")
+                    h2h_c3 = c3_stats.get("h2h", {})
+                    _kpi_card(k4, "历史独赢 3/3 命中率", f"{h2h_c3.get('hit_rate_3of3', 0.0)*100:.1f}%", f"共 {h2h_c3.get('n_unanimous_3of3', 0)} 场")
+
+                    lb_data = ent_rep.get("leaderboard", {})
+                    mkt_names = {"h2h": "独赢 (H2H)", "spreads": "让分 (Spreads)", "totals": "大小分 (Totals)"}
+                    lb_rows = []
+                    for mkt_k in ("h2h", "spreads", "totals"):
+                        mb = lb_data.get(mkt_k, {})
+                        c3m = c3_stats.get(mkt_k, {})
+                        if not mb:
+                            continue
+                        lb_rows.append(
                             {
-                                "CONSENSUS_3OF3": "策略1: 3/3全票精选",
-                                "MODEL_D_MAIN": "策略2: 模型D综合主推",
+                                "玩法赛道": mkt_names[mkt_k],
+                                "模型A (进阶Elo+体能)": f"{mb.get('A', {}).get('accuracy', 0)*100:.1f}%",
+                                "模型B (主客拆分+节奏)": f"{mb.get('B', {}).get('accuracy', 0)*100:.1f}%",
+                                "模型C (SOS毕达+波动率)": f"{mb.get('C', {}).get('accuracy', 0)*100:.1f}%",
+                                "模型D (融合模型)": f"{mb.get('D', {}).get('accuracy', 0)*100:.1f}%",
+                                "Pinnacle 市场基准": f"{mb.get('sharp', {}).get('accuracy', 0)*100:.1f}%",
+                                "3/3全票命中率": f"{c3m.get('hit_rate_3of3', 0)*100:.1f}% ({c3m.get('n_unanimous_3of3', 0)}场)",
                             }
-                        ).fillna(ent_settled["strategy"])
-                        ent_settled["序号"] = ent_settled.groupby("策略").cumcount() + 1
-                        ent_chart = (
-                            alt.Chart(ent_settled)
-                            .mark_line(strokeWidth=2.3)
-                            .encode(
-                                x=alt.X("序号:Q", title="已结算模拟注单序号"),
-                                y=alt.Y("bankroll_after:Q", title="娱乐账户净值 (¥)", scale=alt.Scale(zero=False)),
-                                color=alt.Color("策略:N", title="策略"),
-                                tooltip=["策略", "market_type", "side", "odds", "status", "pnl_amt", "bankroll_after"],
-                            )
-                            .properties(height=260)
                         )
-                        base_rule = (
-                            alt.Chart(pd.DataFrame({"y": [10000.0]}))
-                            .mark_rule(strokeDash=[5, 5], color="#94a3b8")
-                            .encode(y="y:Q")
-                        )
-                        st.altair_chart(ent_chart + base_rule, width="stretch")
+                    if lb_rows:
+                        st.dataframe(pd.DataFrame(lb_rows), width="stretch", hide_index=True)
 
-                # 3. 最新赛程三模型交叉对比表与大白话分析总结
-                st.markdown("#### 🔎 最新赛程三模型交叉对比与大白话归因")
-                if ent_latest_csv.exists():
-                    lat_df = pd.read_csv(ent_latest_csv).tail(20).iloc[::-1].copy()
-                    disp_rows = []
-                    for r in lat_df.itertuples(index=False):
-                        a_zh = to_chinese_team_name(str(r.away_team))
-                        h_zh = to_chinese_team_name(str(r.home_team))
-                        score_str = f"{int(r.away_score)}-{int(r.home_score)}" if pd.notna(r.home_score) else "未赛"
-                        sp_l = f"{float(r.line_spreads):+.1f}" if pd.notna(r.line_spreads) else "—"
-                        tot_l = f"{float(r.line_totals):.1f}" if pd.notna(r.line_totals) else "—"
-                        disp_rows.append(
+                    if ent_ledger_csv.exists():
+                        ent_led_df = pd.read_csv(ent_ledger_csv)
+                        ent_settled = ent_led_df[ent_led_df["status"].isin(["WON", "LOST", "PUSH"])].copy()
+                        if not ent_settled.empty:
+                            ent_settled["策略"] = ent_settled["strategy"].map(
+                                {"CONSENSUS_3OF3": "策略1: 3/3全票精选", "MODEL_D_MAIN": "策略2: 模型D综合主推"}
+                            ).fillna(ent_settled["strategy"])
+                            ent_settled["序号"] = ent_settled.groupby("策略").cumcount() + 1
+                            ent_chart = (
+                                alt.Chart(ent_settled)
+                                .mark_line(strokeWidth=2.3)
+                                .encode(
+                                    x=alt.X("序号:Q", title="历史回测注单序号"),
+                                    y=alt.Y("bankroll_after:Q", title="历史回测净值 (¥)", scale=alt.Scale(zero=False)),
+                                    color=alt.Color("策略:N", title="策略"),
+                                )
+                                .properties(height=240)
+                            )
+                            base_rule = alt.Chart(pd.DataFrame({"y": [10000.0]})).mark_rule(strokeDash=[5, 5], color="#94a3b8").encode(y="y:Q")
+                            st.altair_chart(ent_chart + base_rule, width="stretch")
+
+                    if ent_latest_csv.exists():
+                        lat_df = pd.read_csv(ent_latest_csv).tail(15).iloc[::-1].copy()
+                        disp_rows = [
                             {
                                 "日期": str(r.tipoff_utc)[:10],
-                                "对阵 (客 @ 主)": f"{a_zh} @ {h_zh}",
-                                "比分": score_str,
-                                "A/B/C/D 主胜率": f"{r.p_h2h_A*100:.0f}% / {r.p_h2h_B*100:.0f}% / {r.p_h2h_C*100:.0f}% / {r.p_h2h_D*100:.0f}%",
+                                "对阵 (客 @ 主)": f"{to_chinese_team_name(str(r.away_team))} @ {to_chinese_team_name(str(r.home_team))}",
+                                "比分": f"{int(r.away_score)}-{int(r.home_score)}" if pd.notna(r.home_score) else "未赛",
                                 "独赢共识": "🟢 3/3" if int(r.consensus_h2h) == 3 else "🟡 2/1",
-                                "让分线 / 预期分差D": f"{sp_l} / {float(r.margin_D):+.1f}",
-                                "总分线 / 预期总分D": f"{tot_l} / {float(r.total_D):.1f}",
                                 "大白话归因分析": str(r.summary_zh),
                             }
-                        )
-                    st.dataframe(pd.DataFrame(disp_rows), width="stretch", hide_index=True)
+                            for r in lat_df.itertuples(index=False)
+                        ]
+                        st.dataframe(pd.DataFrame(disp_rows), width="stretch", hide_index=True)
 
 
 if __name__ == "__main__":

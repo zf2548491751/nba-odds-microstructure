@@ -5,11 +5,19 @@ for the NBA Simple Multi-Model Entertainment Predictor Sandbox.
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from experiments.simple_ensemble_predictor.daily_live_runner import (
+    BJ_TZ,
+    init_live_daily_tables,
+    resolve_daily_slate,
+    run_daily_live_pipeline,
+    settle_live_daily_sandbox,
+)
 from experiments.simple_ensemble_predictor.entertainment_pipeline import (
     build_entertainment_bets_for_row,
     generate_plain_zh_summary,
@@ -212,5 +220,234 @@ def test_isolated_entertainment_ledger_push_and_espn_settlement(tmp_path: Path) 
             [{"home_team": "Denver Nuggets", "away_team": "Utah Jazz", "home_score": 120, "away_score": 100}],
         )
         assert n_settled == len(bets_p)
+    finally:
+        conn.close()
+
+
+def _create_mock_prod_db(db_path: Path) -> None:
+    """Create a tiny isolated read-only mock production DB for daily live runner tests."""
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE matches (
+            match_id TEXT PRIMARY KEY,
+            tipoff_utc TEXT NOT NULL,
+            home_team TEXT NOT NULL,
+            away_team TEXT NOT NULL,
+            home_score INTEGER,
+            away_score INTEGER,
+            home_win INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE odds_snapshots (
+            snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            match_id TEXT NOT NULL,
+            captured_utc TEXT NOT NULL,
+            bookmaker TEXT NOT NULL,
+            market_type TEXT NOT NULL,
+            line_value REAL,
+            odds_home REAL NOT NULL,
+            odds_away REAL NOT NULL,
+            is_suspended INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    # 2 finished historical games + 1 upcoming game
+    conn.executemany(
+        "INSERT INTO matches VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("H1", "2026-12-10T01:00:00Z", "Boston Celtics", "Miami Heat", 118, 100, 1),
+            ("H2", "2026-12-12T01:00:00Z", "Denver Nuggets", "Utah Jazz", 122, 108, 1),
+            ("UP1", "2026-12-16T01:00:00Z", "Boston Celtics", "Utah Jazz", None, None, None),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO odds_snapshots (match_id, captured_utc, bookmaker, market_type, line_value, odds_home, odds_away, is_suspended) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+        [
+            ("UP1", "2026-12-15T12:00:00Z", "pinnacle", "h2h", None, 1.45, 2.85),
+            ("UP1", "2026-12-15T12:00:00Z", "pinnacle", "spreads", -6.5, 1.92, 1.92),
+            ("UP1", "2026-12-15T12:00:00Z", "pinnacle", "totals", 224.5, 1.91, 1.91),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_daily_live_2200_bj_freeze_lock(tmp_path: Path) -> None:
+    """
+    Verify 22:00 BJ cutoff freeze lock:
+      - At 21:30 BJ: inserts pre-22:00 prediction (`is_pre_2200_bj=1`).
+      - At 21:50 BJ: updates odds & prediction cleanly before cutoff.
+      - At 22:15 BJ: FREEZES pre-22:00 record (`frozen_pre_2200=1`) and refuses to overwrite odds.
+    """
+    prod_db = tmp_path / "mock_prod.db"
+    sb_db = tmp_path / "sandbox.db"
+    out_dir = tmp_path / "outputs"
+    _create_mock_prod_db(prod_db)
+
+    sp_2130 = {
+        "status": "OK",
+        "matches": [
+            {
+                "home_team": "Boston Celtics",
+                "away_team": "Utah Jazz",
+                "ml_home": 1.38,
+                "ml_away": 2.40,
+                "hdc_line_home": -7.5,
+                "hdc_home": 1.75,
+                "hdc_away": 1.75,
+                "hilo_line": 225.5,
+                "hilo_over": 1.78,
+                "hilo_under": 1.72,
+                "single_allowed": True,
+                "mnl_single": True,
+                "hdc_single": True,
+                "hilo_single": False,
+            }
+        ],
+    }
+    sp_2150 = {
+        "status": "OK",
+        "matches": [dict(sp_2130["matches"][0], hdc_line_home=-8.5, ml_home=1.35)],
+    }
+    sp_2215 = {
+        "status": "OK",
+        "matches": [dict(sp_2130["matches"][0], hdc_line_home=-12.5, ml_home=1.15)],
+    }
+
+    r1 = run_daily_live_pipeline(
+        sale_date_bj="2026-12-15",
+        now_bj=datetime(2026, 12, 15, 21, 30, 0, tzinfo=BJ_TZ),
+        sandbox_db_path=sb_db,
+        hist_db=tmp_path / "none.db",
+        prod_db=prod_db,
+        output_dir=out_dir,
+        sporttery_payload=sp_2130,
+        allow_espn_fallback=False,
+    )
+    assert r1["upsert_stats"]["inserted"] == 1
+
+    r2 = run_daily_live_pipeline(
+        sale_date_bj="2026-12-15",
+        now_bj=datetime(2026, 12, 15, 21, 50, 0, tzinfo=BJ_TZ),
+        sandbox_db_path=sb_db,
+        hist_db=tmp_path / "none.db",
+        prod_db=prod_db,
+        output_dir=out_dir,
+        sporttery_payload=sp_2150,
+        allow_espn_fallback=False,
+    )
+    assert r2["upsert_stats"]["updated"] == 1
+
+    # Post-22:00 rerun MUST freeze and refuse to overwrite line -8.5 with -12.5
+    r3 = run_daily_live_pipeline(
+        sale_date_bj="2026-12-15",
+        now_bj=datetime(2026, 12, 15, 22, 15, 0, tzinfo=BJ_TZ),
+        sandbox_db_path=sb_db,
+        hist_db=tmp_path / "none.db",
+        prod_db=prod_db,
+        output_dir=out_dir,
+        sporttery_payload=sp_2215,
+        allow_espn_fallback=False,
+    )
+    assert r3["upsert_stats"]["frozen_skipped"] == 1
+
+    conn = init_live_daily_tables(sb_db)
+    try:
+        row = conn.execute(
+            "SELECT ml_home, line_spreads, is_pre_2200_bj, frozen_pre_2200 FROM live_daily_predictions WHERE sale_date_bj='2026-12-15'"
+        ).fetchone()
+        assert row == (1.35, -8.5, 1, 1)
+    finally:
+        conn.close()
+
+
+def test_sporttery_alignment_and_disconnect_fallback(tmp_path: Path) -> None:
+    """Verify Sporttery HTTP 567 / disconnect gracefully degrades to local DB fallback without crashing."""
+    prod_db = tmp_path / "mock_prod.db"
+    _create_mock_prod_db(prod_db)
+    now_utc = datetime(2026, 12, 15, 13, 30, 0, tzinfo=timezone.utc)
+
+    slate, note = resolve_daily_slate(
+        sale_date_bj="2026-12-15",
+        now_utc=now_utc,
+        prod_db=prod_db,
+        sporttery_payload={"status": "BLOCKED_VERIFICATION", "matches": []},
+        use_sporttery_network=False,
+    )
+    assert len(slate) == 1
+    assert "local_db_fallback" in note
+    assert slate[0]["home_team"] == "Boston Celtics"
+    assert slate[0]["line_spreads"] == -6.5
+    assert slate[0]["line_totals"] == 224.5
+
+
+def test_live_daily_next_day_settlement_and_cumulative_leaderboard(tmp_path: Path) -> None:
+    """Verify next-day settlement grades A/B/C/D, handles integer PUSH=0 refund, and exports cumulative summary."""
+    prod_db = tmp_path / "mock_prod.db"
+    sb_db = tmp_path / "sandbox.db"
+    out_dir = tmp_path / "outputs"
+    _create_mock_prod_db(prod_db)
+
+    sp_payload = {
+        "status": "OK",
+        "matches": [
+            {
+                "home_team": "Boston Celtics",
+                "away_team": "Utah Jazz",
+                "ml_home": 1.40,
+                "ml_away": 2.35,
+                "hdc_line_home": -5.0,  # Integer line for PUSH test (110 - 105 + (-5.0) = 0)
+                "hdc_home": 1.80,
+                "hdc_away": 1.70,
+                "hilo_line": 210.5,
+                "hilo_over": 1.75,
+                "hilo_under": 1.75,
+                "single_allowed": True,
+                "mnl_single": True,
+                "hdc_single": False,
+                "hilo_single": False,
+            }
+        ],
+    }
+
+    run_daily_live_pipeline(
+        sale_date_bj="2026-12-15",
+        now_bj=datetime(2026, 12, 15, 21, 30, 0, tzinfo=BJ_TZ),
+        sandbox_db_path=sb_db,
+        hist_db=tmp_path / "none.db",
+        prod_db=prod_db,
+        output_dir=out_dir,
+        sporttery_payload=sp_payload,
+        allow_espn_fallback=False,
+    )
+
+    # Settle with final score Celtics 110 - Jazz 105 (H2H home win, Spreads -5.0 PUSH, Totals 215 > 210.5 OVER)
+    res = settle_live_daily_sandbox(
+        sandbox_db_path=sb_db,
+        prod_db=prod_db,
+        output_dir=out_dir,
+        allow_espn_fallback=False,
+        injected_scores={("Boston Celtics", "Utah Jazz"): (110, 105)},
+    )
+    assert res["newly_settled_predictions"] == 1
+    assert res["settled_live_predictions"] == 1
+    assert res["leaderboard"]["h2h"]["D"]["n_non_push"] == 1
+    assert res["leaderboard"]["spreads"]["D"]["n_push"] == 1
+    assert res["leaderboard"]["spreads"]["D"]["n_non_push"] == 0
+    assert (out_dir / "live_daily_summary.json").exists()
+    assert (out_dir / "live_daily_summary.md").exists()
+
+    # Check PUSH refunded 0.0 in live_daily_ledger
+    conn = init_live_daily_tables(sb_db)
+    try:
+        sp_rows = conn.execute(
+            "SELECT status, pnl_amt FROM live_daily_ledger WHERE market_type='spreads'"
+        ).fetchall()
+        assert len(sp_rows) >= 1
+        assert all(st == "PUSH" and abs(pnl) < 1e-9 for st, pnl in sp_rows)
     finally:
         conn.close()

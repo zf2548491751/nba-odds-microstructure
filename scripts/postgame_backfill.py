@@ -156,6 +156,16 @@ def run_postgame_backfill(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, in
     finally:
         conn.close()
 
+    # Safe isolated sandbox settlement (never touches prod DB or raises into main backfill)
+    live_sandbox_settled = 0
+    try:
+        from experiments.simple_ensemble_predictor.daily_live_runner import settle_live_daily_sandbox
+
+        sb_res = settle_live_daily_sandbox(allow_espn_fallback=False)
+        live_sandbox_settled = int(sb_res.get("newly_settled_predictions", 0))
+    except Exception as exc:
+        logger.warning("Isolated entertainment live sandbox settlement skipped: %s", exc)
+
     summary = {
         "scores_backfilled": scores_updated,
         "bets_settled": bets_settled,
@@ -163,6 +173,7 @@ def run_postgame_backfill(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, in
         "shadow_settled": shadow_settled,
         "st_proxy_settled": st_proxy_settled,
         "sporttery_settled": sporttery_settled,
+        "live_sandbox_settled": live_sandbox_settled,
     }
     logger.info("Post-game backfill complete: %s", summary)
     return summary
