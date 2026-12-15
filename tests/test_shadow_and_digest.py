@@ -3,7 +3,7 @@ tests/test_shadow_and_digest.py — Mode 2 Shadow Ledger Isolation, Daily Digest
 
 Verifies:
 1. shadow_daily_ledger is 100% isolated from paper_ledger, daily exposure, drawdown & CLV circuit breakers.
-2. Daily 09:00 AM Beijing digest fires strictly ONCE per Beijing calendar day (daily_digest_sent_date).
+2. Weekly Saturday 19:00 Beijing digest fires strictly ONCE per target Saturday (daily_digest_sent_date).
 3. Mode 2 realtime push strictly fires ONLY for 🟢 GREEN within 5..180 min before tipoff
    (NEVER pushes outside 5..180m, NEVER pushes BLUE or PURPLE realtime).
 """
@@ -150,36 +150,47 @@ def test_daily_digest_strictly_once_per_beijing_day(
 
     conn = get_connection(db_file)
     try:
-        # 08:30 Beijing Time (00:30 UTC) -> too early (< 09:00 BJ), MUST NOT send
-        t_early = datetime(2026, 12, 15, 0, 30, 0, tzinfo=timezone.utc)
-        assert maybe_send_daily_digest(conn, cfg, now_utc=t_early) is False
+        # Friday 19:07 Beijing Time (2026-12-18 11:07 UTC, weekday=4) -> NOT Saturday, MUST NOT send
+        t_fri = datetime(2026, 12, 18, 11, 7, 0, tzinfo=timezone.utc)
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_fri) is False
         assert len(sent_calls) == 0
 
-        # 09:07 Beijing Time (01:07 UTC) -> fires ONCE
-        t_907 = datetime(2026, 12, 15, 1, 7, 0, tzinfo=timezone.utc)
-        assert maybe_send_daily_digest(conn, cfg, now_utc=t_907) is True
-        assert len(sent_calls) == 1
-        assert "【昨日结算复盘" in sent_calls[0][1]
-        assert "【今日赛程与三色状态" in sent_calls[0][1]
+        # Saturday 18:30 Beijing Time (2026-12-19 10:30 UTC, weekday=5) -> too early (< 19:00 BJ), MUST NOT send
+        t_sat_early = datetime(2026, 12, 19, 10, 30, 0, tzinfo=timezone.utc)
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sat_early) is False
+        assert len(sent_calls) == 0
 
-        # 09:27 Beijing Time (01:27 UTC) same day -> MUST NOT send again!
-        t_927 = datetime(2026, 12, 15, 1, 27, 0, tzinfo=timezone.utc)
-        assert maybe_send_daily_digest(conn, cfg, now_utc=t_927) is False
+        # Saturday 19:07 Beijing Time (2026-12-19 11:07 UTC) -> fires ONCE
+        t_sat_1907 = datetime(2026, 12, 19, 11, 7, 0, tzinfo=timezone.utc)
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sat_1907) is True
+        assert len(sent_calls) == 1
+        assert "NBA周报" in sent_calls[0][0]
+        assert "【近7日结算复盘" in sent_calls[0][1]
+        assert "【明日赛程与三色状态" in sent_calls[0][1]
+
+        # Saturday 19:27 Beijing Time (2026-12-19 11:27 UTC) same Saturday -> MUST NOT send again!
+        t_sat_1927 = datetime(2026, 12, 19, 11, 27, 0, tzinfo=timezone.utc)
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sat_1927) is False
         assert len(sent_calls) == 1
 
-        # Next Beijing day 09:07 -> fires once for new day
-        t_next = datetime(2026, 12, 16, 1, 7, 0, tzinfo=timezone.utc)
-        assert maybe_send_daily_digest(conn, cfg, now_utc=t_next) is True
+        # Sunday 19:07 Beijing Time (2026-12-20 11:07 UTC, weekday=6) -> NOT Saturday, MUST NOT send
+        t_sun = datetime(2026, 12, 20, 11, 7, 0, tzinfo=timezone.utc)
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sun) is False
+        assert len(sent_calls) == 1
+
+        # Next Saturday 19:07 Beijing Time (2026-12-26 11:07 UTC) -> fires once for new week
+        t_next_sat = datetime(2026, 12, 26, 11, 7, 0, tzinfo=timezone.utc)
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_next_sat) is True
         assert len(sent_calls) == 2
 
-        # Day 3: heavily delayed GitHub Actions cron (12:47 BJ = 04:47 UTC) -> MUST STILL fire once
-        t_delayed = datetime(2026, 12, 17, 4, 47, 0, tzinfo=timezone.utc)
-        assert maybe_send_daily_digest(conn, cfg, now_utc=t_delayed) is True
+        # Week 3 Saturday with heavily delayed GitHub Actions cron (2027-01-02 22:15 BJ = 14:15 UTC) -> MUST STILL fire once
+        t_sat_delayed = datetime(2027, 1, 2, 14, 15, 0, tzinfo=timezone.utc)
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sat_delayed) is True
         assert len(sent_calls) == 3
 
-        # Day 3 later batch (20:15 BJ = 12:15 UTC) -> MUST NOT send again on same Beijing day
-        t_delayed_dup = datetime(2026, 12, 17, 12, 15, 0, tzinfo=timezone.utc)
-        assert maybe_send_daily_digest(conn, cfg, now_utc=t_delayed_dup) is False
+        # Week 3 Saturday later batch (23:30 BJ = 15:30 UTC) -> MUST NOT send again on same Saturday
+        t_sat_delayed_dup = datetime(2027, 1, 2, 15, 30, 0, tzinfo=timezone.utc)
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sat_delayed_dup) is False
         assert len(sent_calls) == 3
     finally:
         conn.close()
@@ -290,24 +301,24 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
     cfg = load_settings(ROOT_DIR / "config" / "settings.yaml")
     db_file = tmp_path / "health_check.db"
     init_db(db_file)
-    now_utc = datetime(2026, 12, 16, 1, 7, 0, tzinfo=timezone.utc)  # 09:07 Beijing Time
+    now_utc = datetime(2026, 12, 19, 11, 7, 0, tzinfo=timezone.utc)  # Saturday 19:07 Beijing Time
 
     conn = get_connection(db_file)
     try:
-        # Case 1: Empty DB (0 snapshots in 24h) -> MUST trigger 🔴 alert at top and in health section
+        # Case 1: Empty DB (0 snapshots in 7d) -> MUST trigger 🔴 alert at top and in health section
         title_empty, body_empty = build_daily_digest(conn, cfg, now_utc=now_utc)
         assert "🔴" in title_empty
-        assert "【☁️ 云端抓取体检｜过去 24 小时】" in body_empty
-        assert "24h新增快照为0" in body_empty
+        assert "【☁️ 云端抓取体检｜过去 7 天】" in body_empty
+        assert "7天新增快照为0" in body_empty
 
-        # Case 2: Healthy 24h runs + 2 matches with Pinnacle & soft books + yesterday backfilled 1/1
+        # Case 2: Healthy 7d runs + 1 finished match backfilled + 1 tomorrow upcoming match
         upsert_match(
             conn,
             {
-                "match_id": "m_yest",
+                "match_id": "m_finished",
                 "league": "basketball_nba",
                 "season": "2026-27",
-                "tipoff_utc": "2026-12-15T02:00:00Z",  # 2026-12-15 10:00 BJ (yesterday)
+                "tipoff_utc": "2026-12-19T02:00:00Z",  # 2026-12-19 10:00 BJ (Saturday morning, finished)
                 "home_team": "Boston Celtics",
                 "away_team": "Miami Heat",
                 "home_score": 112,
@@ -318,23 +329,23 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
         upsert_match(
             conn,
             {
-                "match_id": "m_today",
+                "match_id": "m_tomorrow",
                 "league": "basketball_nba",
                 "season": "2026-27",
-                "tipoff_utc": "2026-12-16T03:00:00Z",  # 2026-12-16 11:00 BJ (today)
+                "tipoff_utc": "2026-12-20T03:00:00Z",  # 2026-12-20 11:00 BJ (Sunday morning, upcoming)
                 "home_team": "Los Angeles Lakers",
                 "away_team": "Golden State Warriors",
             },
         )
-        cap_24h = "2026-12-16T00:47:00Z"  # 08:47 BJ
+        cap_7d = "2026-12-19T00:47:00Z"  # 12-19 08:47 BJ
         insert_odds_snapshots(
             conn,
             [
                 {
-                    "match_id": "m_today",
-                    "captured_utc": cap_24h,
-                    "last_seen_utc": cap_24h,
-                    "mins_to_tipoff": 133.0,
+                    "match_id": "m_tomorrow",
+                    "captured_utc": cap_7d,
+                    "last_seen_utc": cap_7d,
+                    "mins_to_tipoff": 1573.0,
                     "bookmaker": "pinnacle",
                     "book_tier": "sharp",
                     "market_type": "h2h",
@@ -344,10 +355,10 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
                     "is_suspended": 0,
                 },
                 {
-                    "match_id": "m_today",
-                    "captured_utc": cap_24h,
-                    "last_seen_utc": cap_24h,
-                    "mins_to_tipoff": 133.0,
+                    "match_id": "m_tomorrow",
+                    "captured_utc": cap_7d,
+                    "last_seen_utc": cap_7d,
+                    "mins_to_tipoff": 1573.0,
                     "bookmaker": "bet365",
                     "book_tier": "soft",
                     "market_type": "h2h",
@@ -360,7 +371,7 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
         )
         record_collector_run(
             conn,
-            run_utc=cap_24h,
+            run_utc=cap_7d,
             events_found=6,
             matches_with_odds=1,
             new_snapshots=2,
@@ -370,22 +381,22 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
         set_kv_state(conn, "last_backfill_status", "OK")
         conn.commit()
 
-        h_ok = compute_collector_health_24h(conn, cfg, now_utc=now_utc)
+        h_ok = compute_collector_health_24h(conn, cfg, now_utc=now_utc, window_hours=168)
         assert h_ok["ok_runs_24h"] == 1
         assert h_ok["matches_24h"] == 1
         assert h_ok["pin_matches_24h"] == 1
         assert h_ok["avg_books_24h"] == pytest.approx(2.0)
         assert h_ok["new_snaps_24h"] == 2
-        assert h_ok["latest_bj_hm"] == "08:47"
+        assert h_ok["latest_bj_hm"] == "12-19 08:47"
         assert h_ok["yest_backfilled"] == 1 and h_ok["yest_total"] == 1
         assert h_ok["anomalies"] == []
 
         title_ok, body_ok = build_daily_digest(conn, cfg, now_utc=now_utc)
-        assert "☀️ NBA早报" in title_ok
+        assert "📊 NBA周报" in title_ok
         assert "🔴" not in title_ok
-        assert "🟢 过去24小时运行正常" in body_ok
+        assert "🟢 过去7天运行正常" in body_ok
         # Strictly 4 content lines under the health header
-        health_part = body_ok.split("【☁️ 云端抓取体检｜过去 24 小时】\n", 1)[1]
+        health_part = body_ok.split("【☁️ 云端抓取体检｜过去 7 天】\n", 1)[1]
         assert len(health_part.splitlines()) == 4
 
         # Case 3: Inject ERROR run + low credits (<=50) + match missing Pinnacle -> 🔴 in top & health section
@@ -395,7 +406,7 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
                 "match_id": "m_no_pin",
                 "league": "basketball_nba",
                 "season": "2026-27",
-                "tipoff_utc": "2026-12-16T04:00:00Z",
+                "tipoff_utc": "2026-12-20T04:00:00Z",
                 "home_team": "Denver Nuggets",
                 "away_team": "Phoenix Suns",
             },
@@ -405,9 +416,9 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
             [
                 {
                     "match_id": "m_no_pin",
-                    "captured_utc": "2026-12-16T00:55:00Z",
-                    "last_seen_utc": "2026-12-16T00:55:00Z",
-                    "mins_to_tipoff": 185.0,
+                    "captured_utc": "2026-12-19T00:55:00Z",
+                    "last_seen_utc": "2026-12-19T00:55:00Z",
+                    "mins_to_tipoff": 1625.0,
                     "bookmaker": "bet365",
                     "book_tier": "soft",
                     "market_type": "h2h",
@@ -420,7 +431,7 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
         )
         record_collector_run(
             conn,
-            run_utc="2026-12-16T01:00:00Z",
+            run_utc="2026-12-19T01:00:00Z",
             events_found=0,
             matches_with_odds=0,
             new_snapshots=0,
@@ -431,7 +442,7 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
         conn.commit()
 
         title_bad, body_bad = build_daily_digest(conn, cfg, now_utc=now_utc)
-        assert "🔴 NBA早报预警" in title_bad
+        assert "🔴 NBA周报预警" in title_bad
         assert "🔴【云端抓取异常】" in body_bad
         assert "采集报错1次" in body_bad
         assert "Pinnacle缺失1场" in body_bad

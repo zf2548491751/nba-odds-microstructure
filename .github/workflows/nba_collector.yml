@@ -5,8 +5,9 @@ on:
     # NBA active hours: UTC 21:00-23:47 and 00:07-04:47 (24 runs/day)
     - cron: "7,27,47 21-23 * * *"
     - cron: "7,27,47 0-4 * * *"
-    # Post-game settlement (UTC 12:15) & mid-day patrol (UTC 17:15) (2 runs/day)
-    - cron: "15 12,17 * * *"
+    # Post-game settlement & Sat 19:07 BJ weekly digest (UTC 11:07) + patrol (UTC 17:15) (2 runs/day)
+    - cron: "7 11 * * *"
+    - cron: "15 17 * * *"
   workflow_dispatch:
     inputs:
       backfill:
@@ -61,30 +62,23 @@ jobs:
             echo "No existing nba_odds_market.db asset yet; will initialize fresh DB."
           fi
 
-      - name: Run Odds Collector & Live Paper Scanner
+      - name: Run Odds Collector, Post-game Backfill (UTC 11:xx / 19:xx BJ) & Live Paper Scanner
         env:
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
           ODDSPAPI_API_KEY: ${{ secrets.ODDSPAPI_API_KEY }}
           BARK_PUSH_URL: ${{ secrets.BARK_PUSH_URL }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
-        run: |
-          python scripts/run_collector.py --once
-          python scripts/run_live_scanner.py --once
-
-      - name: Post-game backfill & CLV settlement (UTC 12:xx batch or manual backfill=true)
-        env:
-          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
-          ODDSPAPI_API_KEY: ${{ secrets.ODDSPAPI_API_KEY }}
           MANUAL_BACKFILL: ${{ inputs.backfill }}
         run: |
+          python scripts/run_collector.py --once
           UTC_HOUR=$(date -u +%H)
-          if [ "$UTC_HOUR" = "12" ] || [ "$MANUAL_BACKFILL" = "true" ]; then
-            echo "Running post-game score backfill & CLV settlement (UTC_HOUR=$UTC_HOUR, MANUAL_BACKFILL=$MANUAL_BACKFILL)..."
+          if [ "$UTC_HOUR" = "11" ] || [ "$MANUAL_BACKFILL" = "true" ]; then
+            echo "Running post-game score backfill & CLV settlement before scanner/digest (UTC_HOUR=$UTC_HOUR, MANUAL_BACKFILL=$MANUAL_BACKFILL)..."
             python scripts/postgame_backfill.py
-            python scripts/run_live_scanner.py --once
           else
             echo "Skipping post-game backfill (UTC_HOUR=$UTC_HOUR)."
           fi
+          python scripts/run_live_scanner.py --once
 
       - name: Checkpoint SQLite WAL into single file & upload to Release live-db
         env:
@@ -107,9 +101,9 @@ jobs:
             echo "Uploaded daily_review_ledger.csv to Release live-db."
           fi
 
-          # Daily anti-loss backup on UTC 12:xx batch (or manual backfill=true)
+          # Daily anti-loss backup on UTC 11:xx (19:xx BJ) batch (or manual backfill=true)
           UTC_HOUR=$(date -u +%H)
-          if [ "$UTC_HOUR" = "12" ] || [ "$MANUAL_BACKFILL" = "true" ]; then
+          if [ "$UTC_HOUR" = "11" ] || [ "$MANUAL_BACKFILL" = "true" ]; then
             TODAY_UTC=$(date -u +%Y-%m-%d)
             BAK_FILE="data/nba_odds_market_${TODAY_UTC}.db"
             cp data/nba_odds_market.db "$BAK_FILE"

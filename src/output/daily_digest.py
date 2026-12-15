@@ -1,8 +1,8 @@
 """
-src/output/daily_digest.py — Mode 2 Daily 09:00 AM Beijing 3-Tier Review & Slate Digest.
+src/output/daily_digest.py — Mode 2 Weekly Saturday 19:00 Beijing 3-Tier Review & Slate Digest.
 
 Strictly deduplicated by Beijing Date (YYYY-MM-DD) in SQLite system_kv_state
-(`daily_digest_sent_date`) so it fires AT MOST ONCE per Beijing day.
+(`daily_digest_sent_date`) so it fires AT MOST ONCE per target Saturday.
 
 CLI one-line preview push to WeChat PushPlus / Bark:
     python -m src.output.daily_digest --test
@@ -60,17 +60,22 @@ def compute_collector_health_24h(
     cfg: dict[str, Any],
     *,
     now_utc: datetime | None = None,
+    window_hours: int = 24,
 ) -> dict[str, Any]:
     """
-    Aggregate past-24h cloud collector & backfill health metrics and anomaly flags.
+    Aggregate past-`window_hours` (24h or 168h/7d) cloud collector & backfill health metrics and anomaly flags.
     """
     ensure_shadow_tables(conn)
     now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_iso = to_utc_iso(now_dt)
-    since_24h_iso = to_utc_iso(now_dt - timedelta(hours=24))
-    yesterday_bj = (now_dt.astimezone(BJ_TZ) - timedelta(days=1)).strftime("%Y-%m-%d")
+    since_iso = to_utc_iso(now_dt - timedelta(hours=window_hours))
+    now_bj = now_dt.astimezone(BJ_TZ)
+    today_bj = now_bj.strftime("%Y-%m-%d")
+    window_days = max(1, (window_hours + 23) // 24)
+    start_bj = (now_bj - timedelta(days=window_days - 1)).strftime("%Y-%m-%d")
+    window_label = "7天" if window_hours >= 168 else f"{window_hours}h"
 
-    # 1. Collector run counts in past 24h
+    # 1. Collector run counts in past window
     run_rows = conn.execute(
         """
         SELECT status, COUNT(*) AS cnt
@@ -78,7 +83,7 @@ def compute_collector_health_24h(
          WHERE run_utc >= ?
          GROUP BY status
         """,
-        (since_24h_iso,),
+        (since_iso,),
     ).fetchall()
     run_counts = {str(r["status"]): int(r["cnt"]) for r in run_rows}
     ok_runs_24h = run_counts.get("OK", 0)
@@ -90,18 +95,22 @@ def compute_collector_health_24h(
     new_snaps_24h = int(
         conn.execute(
             "SELECT COUNT(*) FROM odds_snapshots WHERE captured_utc >= ?",
-            (since_24h_iso,),
+            (since_iso,),
         ).fetchone()[0]
     )
     latest_cap_row = conn.execute("SELECT MAX(captured_utc) AS mx FROM odds_snapshots").fetchone()
     latest_cap_iso = latest_cap_row["mx"] if latest_cap_row and latest_cap_row["mx"] else None
     latest_bj_hm = (
-        parse_utc_iso(str(latest_cap_iso)).astimezone(BJ_TZ).strftime("%H:%M")
-        if latest_cap_iso
-        else "无"
+        parse_utc_iso(str(latest_cap_iso)).astimezone(BJ_TZ).strftime("%m-%d %H:%M")
+        if (latest_cap_iso and window_hours >= 168)
+        else (
+            parse_utc_iso(str(latest_cap_iso)).astimezone(BJ_TZ).strftime("%H:%M")
+            if latest_cap_iso
+            else "无"
+        )
     )
 
-    # 3. Bookmaker completeness over past 24h active snapshots (captured or last_seen)
+    # 3. Bookmaker completeness over active snapshots in window (captured or last_seen)
     cov_rows = conn.execute(
         """
         SELECT match_id,
@@ -111,7 +120,7 @@ def compute_collector_health_24h(
          WHERE captured_utc >= ? OR last_seen_utc >= ?
          GROUP BY match_id
         """,
-        (since_24h_iso, since_24h_iso),
+        (since_iso, since_iso),
     ).fetchall()
     matches_24h = len(cov_rows)
     pin_matches_24h = sum(int(r["has_pin"]) for r in cov_rows)
@@ -119,7 +128,7 @@ def compute_collector_health_24h(
         sum(int(r["n_books"]) for r in cov_rows) / matches_24h if matches_24h > 0 else 0.0
     )
 
-    # 4. Yesterday's finished-game score/closing-line backfill progress
+    # 4. Finished-game score/closing-line backfill progress over [start_bj, today_bj]
     all_matches = conn.execute(
         "SELECT match_id, tipoff_utc, home_win FROM matches WHERE tipoff_utc < ?",
         (now_iso,),
@@ -127,7 +136,8 @@ def compute_collector_health_24h(
     yest_total = 0
     yest_backfilled = 0
     for m in all_matches:
-        if _utc_to_bj_date(str(m["tipoff_utc"])) == yesterday_bj:
+        m_bj = _utc_to_bj_date(str(m["tipoff_utc"]))
+        if start_bj <= m_bj <= today_bj:
             yest_total += 1
             if m["home_win"] is not None:
                 yest_backfilled += 1
@@ -157,7 +167,7 @@ def compute_collector_health_24h(
     # 6. Anomaly rules (any triggers 🔴 in top banner AND health section)
     anomalies: list[str] = []
     if new_snaps_24h == 0:
-        anomalies.append("24h新增快照为0")
+        anomalies.append(f"{window_label}新增快照为0")
     if error_runs_24h > 0:
         anomalies.append(f"采集报错{error_runs_24h}次")
     if matches_24h > 0 and pin_matches_24h < matches_24h:
@@ -190,16 +200,17 @@ def build_daily_digest(
     now_utc: datetime | None = None,
 ) -> tuple[str, str]:
     """
-    Build the plain-Chinese 3-part 09:00 AM Beijing Daily Digest:
-      (a) 【昨日结算复盘】
-      (b) 【今日赛程与三色状态】
-      (c) 【☁️ 云端抓取体检｜过去 24 小时】 (4 plain-Chinese lines)
+    Build the plain-Chinese 3-part Weekly Saturday 19:00 Beijing Digest:
+      (a) 【近7日结算复盘】 (past 7 Beijing days inclusive: today-6d .. today)
+      (b) 【明日赛程与三色状态】 (tomorrow's upcoming NBA slate in Beijing date)
+      (c) 【☁️ 云端抓取体检｜过去 7 天】 (4 plain-Chinese lines)
     """
     ensure_shadow_tables(conn)
     now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_bj = now_dt.astimezone(BJ_TZ)
     today_bj = now_bj.strftime("%Y-%m-%d")
-    yesterday_bj = (now_bj - timedelta(days=1)).strftime("%Y-%m-%d")
+    week_start_bj = (now_bj - timedelta(days=6)).strftime("%Y-%m-%d")
+    tomorrow_bj = (now_bj + timedelta(days=1)).strftime("%Y-%m-%d")
 
     rc = cfg["risk_controls"]
     lv = cfg["channel_execution"]["low_vig_params"]
@@ -210,7 +221,7 @@ def build_daily_digest(
     rolling_clv = get_rolling_clv(conn, window=100, min_samples=100)
     is_halted = (rolling_dd >= float(rc["halt_max_drawdown"])) or (rolling_clv < float(rc["halt_rolling_100_clv"]))
 
-    health = compute_collector_health_24h(conn, cfg, now_utc=now_dt)
+    health = compute_collector_health_24h(conn, cfg, now_utc=now_dt, window_hours=168)
     api_rem_int = health["api_rem_int"]
     api_rem_str = f"{api_rem_int}/500" if api_rem_int is not None else "未知"
     api_low = api_rem_int is not None and api_rem_int <= int(cfg.get("api", {}).get("min_remaining_credits", 20))
@@ -219,8 +230,12 @@ def build_daily_digest(
     if not shadow_df.empty:
         shadow_df["bj_date"] = shadow_df["tipoff_utc"].apply(_utc_to_bj_date)
 
-    yest_df = shadow_df[shadow_df["bj_date"] == yesterday_bj] if not shadow_df.empty else pd.DataFrame()
-    yest_games = int(yest_df["match_id"].nunique()) if not yest_df.empty else 0
+    review_df = (
+        shadow_df[(shadow_df["bj_date"] >= week_start_bj) & (shadow_df["bj_date"] <= today_bj)]
+        if not shadow_df.empty
+        else pd.DataFrame()
+    )
+    review_games = int(review_df["match_id"].nunique()) if not review_df.empty else 0
 
     # Cumulative GREEN record
     cum_green = shadow_df[(shadow_df["tier"] == "GREEN") & (shadow_df["status"].isin(["WON", "LOST"]))] if not shadow_df.empty else pd.DataFrame()
@@ -228,26 +243,25 @@ def build_daily_digest(
     cg_l = int((cum_green["status"] == "LOST").sum()) if not cum_green.empty else 0
     cg_pnl = float(cum_green["pnl_amt"].fillna(0.0).sum()) if not cum_green.empty else 0.0
 
-    # Today's slate (upcoming vs already started)
-    today_matches = pd.read_sql_query("SELECT * FROM matches ORDER BY tipoff_utc ASC", conn)
-    today_upcoming: list[str] = []
-    today_started_cnt = 0
+    # Tomorrow's upcoming slate (Beijing date = tomorrow_bj, plus any rare unstarted late-night today_bj games)
+    all_matches = pd.read_sql_query("SELECT * FROM matches ORDER BY tipoff_utc ASC", conn)
+    upcoming_lines: list[str] = []
 
-    shadow_today = shadow_df[shadow_df["bj_date"] == today_bj] if not shadow_df.empty else pd.DataFrame()
-    if not today_matches.empty:
-        for m in today_matches.itertuples(index=False):
+    shadow_tomorrow = shadow_df[shadow_df["bj_date"] == tomorrow_bj] if not shadow_df.empty else pd.DataFrame()
+    if not all_matches.empty:
+        for m in all_matches.itertuples(index=False):
             tip_dt = parse_utc_iso(str(m.tipoff_utc))
-            if tip_dt.astimezone(BJ_TZ).strftime("%Y-%m-%d") != today_bj:
+            tip_bj_date = tip_dt.astimezone(BJ_TZ).strftime("%Y-%m-%d")
+            if tip_bj_date != tomorrow_bj:
                 continue
             if tip_dt <= now_dt:
-                today_started_cnt += 1
                 continue
 
             h_zh = to_chinese_team_name(m.home_team)
             a_zh = to_chinese_team_name(m.away_team)
             tip_hm = tip_dt.astimezone(BJ_TZ).strftime("%H:%M")
 
-            m_sh = shadow_today[shadow_today["match_id"] == m.match_id] if not shadow_today.empty else pd.DataFrame()
+            m_sh = shadow_tomorrow[shadow_tomorrow["match_id"] == m.match_id] if not shadow_tomorrow.empty else pd.DataFrame()
             if not m_sh.empty:
                 # Pick highest priority tier recorded (GREEN > BLUE > PURPLE)
                 prio = {"GREEN": 0, "BLUE": 1, "PURPLE": 2}
@@ -256,18 +270,18 @@ def build_daily_digest(
                 pick_zh = h_zh if best_r["side"] == "home" else a_zh
                 floor_o = math.ceil(((1.0 + min_ev) / max(float(best_r["p_sharp"]), 1e-6)) * 100.0) / 100.0
                 if t_name == "GREEN":
-                    today_upcoming.append(
+                    upcoming_lines.append(
                         f"  🟢 {tip_hm} {a_zh}@{h_zh}｜买{pick_zh}@{best_r['target_book'].upper()} "
                         f"{float(best_r['odds_recorded']):.2f}(底线{floor_o:.2f})｜建议{float(best_r['stake_amt']):.0f}元"
                     )
                 else:
                     tag = "🔵蓝灯观察" if t_name == "BLUE" else "🟣紫灯全量"
-                    today_upcoming.append(
+                    upcoming_lines.append(
                         f"  {tag} {tip_hm} {a_zh}@{h_zh}｜看好{pick_zh}@{best_r['target_book'].upper()} "
                         f"{float(best_r['odds_recorded']):.2f}（已自动虚拟记账）"
                     )
             else:
-                today_upcoming.append(f"  ⏳ {tip_hm} {a_zh}@{h_zh}（待进入赛前3小时窗口自动记账）")
+                upcoming_lines.append(f"  ⏳ {tip_hm} {a_zh}@{h_zh}（待进入赛前3小时窗口自动记账）")
 
     # Assemble title & top warning banner
     warn_lines: list[str] = []
@@ -279,9 +293,9 @@ def build_daily_digest(
         warn_lines.append(f"🔴【云端抓取异常】{'；'.join(health['anomalies'])}，请及时检查！")
 
     title = (
-        f"🔴 NBA早报预警｜{today_bj} 复盘与赛程"
+        f"🔴 NBA周报预警｜{today_bj} 近7日复盘与赛程"
         if warn_lines
-        else f"☀️ NBA早报｜{today_bj} 三色复盘与今日赛程"
+        else f"📊 NBA周报｜{today_bj} 近7日三色复盘与明日赛程"
     )
 
     body_lines: list[str] = []
@@ -289,27 +303,25 @@ def build_daily_digest(
         body_lines.extend(warn_lines)
         body_lines.append("")
 
-    body_lines.append(f"【昨日结算复盘 ({yesterday_bj})】共 {yest_games} 场")
-    body_lines.append(_format_tier_summary(yest_df, "GREEN"))
-    body_lines.append(_format_tier_summary(yest_df, "BLUE"))
-    body_lines.append(_format_tier_summary(yest_df, "PURPLE"))
+    body_lines.append(f"【近7日结算复盘 ({week_start_bj} ~ {today_bj})】共 {review_games} 场")
+    body_lines.append(_format_tier_summary(review_df, "GREEN"))
+    body_lines.append(_format_tier_summary(review_df, "BLUE"))
+    body_lines.append(_format_tier_summary(review_df, "PURPLE"))
     risk_txt = "🔴熔断" if is_halted else "🟢NORMAL"
     body_lines.append(
         f"  累计绿灯：{cg_w}胜{cg_l}负（{cg_pnl:+.0f}元）｜风控：{risk_txt}｜API余量：{api_rem_str}"
     )
 
     body_lines.append("")
-    body_lines.append(f"【今日赛程与三色状态 ({today_bj})】")
-    if today_upcoming:
-        body_lines.extend(today_upcoming[:12])
+    body_lines.append(f"【明日赛程与三色状态 ({tomorrow_bj})】")
+    if upcoming_lines:
+        body_lines.extend(upcoming_lines[:12])
     else:
-        body_lines.append("  今日暂无未开赛 NBA 场次。")
-    if today_started_cnt > 0:
-        body_lines.append(f"  （另有 {today_started_cnt} 场今日早场已开赛，均已自动录账留待明日结算）")
+        body_lines.append("  明日暂无未开赛 NBA 场次。")
 
-    # Section 3: Strictly 4 plain-Chinese lines of 24h Cloud Collector Health
+    # Section 3: Strictly 4 plain-Chinese lines of 7-day Cloud Collector Health
     body_lines.append("")
-    body_lines.append("【☁️ 云端抓取体检｜过去 24 小时】")
+    body_lines.append("【☁️ 云端抓取体检｜过去 7 天】")
     body_lines.append(
         f"  抓取量：成功 {health['ok_runs_24h']} 次｜覆盖 {health['matches_24h']} 场｜"
         f"新增 {health['new_snaps_24h']} 条（累计 {health['total_snaps']} 条）｜最新 {health['latest_bj_hm']}"
@@ -319,7 +331,7 @@ def build_daily_digest(
         f"场均在线机构 {health['avg_books_24h']:.1f} 家"
     )
     body_lines.append(
-        f"  赛后回补与备份：昨日比分/封盘回补 {health['yest_backfilled']}/{health['yest_total']} 场"
+        f"  赛后回补与备份：近7日比分/封盘回补 {health['yest_backfilled']}/{health['yest_total']} 场"
         f"（最近回补：{health['last_backfill_status']}）"
     )
     if health["anomalies"]:
@@ -328,7 +340,7 @@ def build_daily_digest(
         )
     else:
         body_lines.append(
-            f"  剩余额度与预警：API 剩余 {api_rem_str}｜🟢 过去24小时运行正常"
+            f"  剩余额度与预警：API 剩余 {api_rem_str}｜🟢 过去7天运行正常"
         )
 
     return title, "\n".join(body_lines)
@@ -342,11 +354,11 @@ def maybe_send_daily_digest(
     force: bool = False,
 ) -> bool:
     """
-    Send daily digest once per Beijing day on the first valid scan at or after
-    daily_digest_bj_hour (default 09:00 BJ / 01:00 UTC).
+    Send weekly digest once per target weekday (default Saturday=5) on the first valid scan
+    at or after daily_digest_bj_hour (default 19:00 BJ / 11:00 UTC).
     Strictly deduplicated by `daily_digest_sent_date` so GitHub Actions cron delays
     never cause a missed digest and never cause duplicate sends.
-    Returns True if sent in this call, False if skipped/already sent today.
+    Returns True if sent in this call, False if skipped/already sent on this target date.
     """
     notif_cfg = cfg.get("notifications", {})
     if not force and not notif_cfg.get("daily_digest_enabled", True):
@@ -355,9 +367,13 @@ def maybe_send_daily_digest(
     now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_bj = now_dt.astimezone(BJ_TZ)
     today_bj = now_bj.strftime("%Y-%m-%d")
-    target_hour = int(notif_cfg.get("daily_digest_bj_hour", 9))
+    target_hour = int(notif_cfg.get("daily_digest_bj_hour", 19))
+    raw_weekday = notif_cfg.get("daily_digest_bj_weekday", 5)
+    target_weekday = int(raw_weekday) if raw_weekday is not None else None
 
     if not force:
+        if target_weekday is not None and now_bj.weekday() != target_weekday:
+            return False
         if now_bj.hour < target_hour:
             return False
         last_sent = get_kv_state(conn, "daily_digest_sent_date", "")
@@ -374,7 +390,7 @@ def maybe_send_daily_digest(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="NBA Daily 09:00 AM Beijing Digest")
+    parser = argparse.ArgumentParser(description="NBA Weekly Saturday 19:00 Beijing Digest")
     parser.add_argument("--test", action="store_true", help="Send a preview Daily Digest to your phone now")
     parser.add_argument("--db", default=str(DEFAULT_DB_PATH))
     parser.add_argument("--settings", default=str(DEFAULT_SETTINGS_PATH))
