@@ -267,11 +267,21 @@ def update_match_result(
     return cur.rowcount
 
 
+def _snapshot_cache_key(
+    match_id: str,
+    bookmaker: str,
+    market_type: str,
+    line_value: float | None,
+) -> tuple[str, str, str, float | None]:
+    lv = None if line_value is None else round(float(line_value), 3)
+    return (str(match_id), str(bookmaker), str(market_type), lv)
+
+
 def load_latest_snapshot_cache(
     conn: sqlite3.Connection,
-) -> dict[tuple[str, str, str], dict[str, Any]]:
+) -> dict[tuple[str, str, str, float | None], dict[str, Any]]:
     """
-    Load the most recent snapshot per (match_id, bookmaker, market_type) into memory
+    Load the most recent snapshot per (match_id, bookmaker, market_type, line_value) into memory
     to seed the deduplication cache across daemon restarts.
     """
     rows = conn.execute(
@@ -281,16 +291,18 @@ def load_latest_snapshot_cache(
                o.odds_home, o.odds_away, o.is_suspended
           FROM odds_snapshots o
           JOIN (
-              SELECT match_id, bookmaker, market_type, MAX(snapshot_id) AS max_id
+              SELECT match_id, bookmaker, market_type,
+                     COALESCE(ROUND(line_value, 3), -999999.0) AS line_key,
+                     MAX(snapshot_id) AS max_id
                 FROM odds_snapshots
-               GROUP BY match_id, bookmaker, market_type
+               GROUP BY match_id, bookmaker, market_type, line_key
           ) latest
             ON o.snapshot_id = latest.max_id
         """
     ).fetchall()
-    cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+    cache: dict[tuple[str, str, str, float | None], dict[str, Any]] = {}
     for r in rows:
-        key = (r["match_id"], r["bookmaker"], r["market_type"])
+        key = _snapshot_cache_key(r["match_id"], r["bookmaker"], r["market_type"], r["line_value"])
         cache[key] = {
             "snapshot_id": int(r["snapshot_id"]),
             "captured_utc": r["captured_utc"],
@@ -306,7 +318,7 @@ def load_latest_snapshot_cache(
 def upsert_odds_snapshots_dedup(
     conn: sqlite3.Connection,
     snapshots: Iterable[dict[str, Any]],
-    latest_cache: dict[tuple[str, str, str], dict[str, Any]],
+    latest_cache: dict[tuple[Any, ...], dict[str, Any]],
     poll_interval_minutes: float,
     *,
     gap_multiplier: float = 1.8,
@@ -349,7 +361,7 @@ def upsert_odds_snapshots_dedup(
         odds_a = float(snap["odds_away"])
         is_susp = int(snap.get("is_suspended", 0))
 
-        key = (str(snap["match_id"]), str(snap["bookmaker"]), str(snap["market_type"]))
+        key = _snapshot_cache_key(str(snap["match_id"]), str(snap["bookmaker"]), str(snap["market_type"]), line_val)
         prev = latest_cache.get(key)
 
         can_update = False

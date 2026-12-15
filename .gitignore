@@ -23,6 +23,9 @@ data/backtest_report.json
 data/kaggle_backtest_report.json
 data/oddspapi_backtest_report.json
 data/edge_landscape_report.json
+data/spreads_totals_edge_report.json
+data/spreads_totals_backtest_report.json
+data/midgame_movement_report.json
 
 # Large raw datasets, caches, reference clones, and trained binary models
 data/raw/

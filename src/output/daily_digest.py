@@ -55,6 +55,23 @@ def _format_tier_summary(df: pd.DataFrame, tier: str) -> str:
     return f"  {TIER_EMOJI[tier]}：{len(sub)} 单（{wins}胜{losses}负｜虚拟盈亏 {pnl:+.0f} 元｜均CLV {clv_txt}）"
 
 
+def _format_st_proxy_summary(df: pd.DataFrame) -> str:
+    if df.empty:
+        return "  📐 让分/大小分代理影子：0 单"
+    settled = df[df["status"].isin(["WON", "LOST", "PUSH"])]
+    wins = int((settled["status"] == "WON").sum())
+    losses = int((settled["status"] == "LOST").sum())
+    pushes = int((settled["status"] == "PUSH").sum())
+    pnl = float(settled["pnl_amt"].fillna(0.0).sum()) if not settled.empty else 0.0
+    valid_clv = df["clv_pct"].dropna()
+    n_clv = int(len(valid_clv))
+    if n_clv > 0:
+        clv_txt = f"有效CLV {valid_clv.mean()*100:+.2f}%({n_clv}/{len(df)})"
+    else:
+        clv_txt = f"有效CLV 无独立收盘(0/{len(df)})"
+    return f"  📐 让分/大小分代理影子：{len(df)} 单（{wins}胜{losses}负{pushes}走｜虚拟盈亏 {pnl:+.0f} 元｜{clv_txt}）"
+
+
 def compute_collector_health_24h(
     conn: sqlite3.Connection,
     cfg: dict[str, Any],
@@ -237,6 +254,15 @@ def build_daily_digest(
     )
     review_games = int(review_df["match_id"].nunique()) if not review_df.empty else 0
 
+    st_proxy_df = pd.read_sql_query("SELECT * FROM shadow_st_proxy_ledger ORDER BY tipoff_utc ASC", conn)
+    if not st_proxy_df.empty:
+        st_proxy_df["bj_date"] = st_proxy_df["tipoff_utc"].apply(_utc_to_bj_date)
+    st_proxy_review = (
+        st_proxy_df[(st_proxy_df["bj_date"] >= week_start_bj) & (st_proxy_df["bj_date"] <= today_bj)]
+        if not st_proxy_df.empty
+        else pd.DataFrame()
+    )
+
     # Cumulative GREEN record
     cum_green = shadow_df[(shadow_df["tier"] == "GREEN") & (shadow_df["status"].isin(["WON", "LOST"]))] if not shadow_df.empty else pd.DataFrame()
     cg_w = int((cum_green["status"] == "WON").sum()) if not cum_green.empty else 0
@@ -307,6 +333,7 @@ def build_daily_digest(
     body_lines.append(_format_tier_summary(review_df, "GREEN"))
     body_lines.append(_format_tier_summary(review_df, "BLUE"))
     body_lines.append(_format_tier_summary(review_df, "PURPLE"))
+    body_lines.append(_format_st_proxy_summary(st_proxy_review))
     risk_txt = "🔴熔断" if is_halted else "🟢NORMAL"
     body_lines.append(
         f"  累计绿灯：{cg_w}胜{cg_l}负（{cg_pnl:+.0f}元）｜风控：{risk_txt}｜API余量：{api_rem_str}"

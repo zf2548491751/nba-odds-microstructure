@@ -64,7 +64,7 @@ from src.output.notifier import (
     should_send_green_card,
 )
 from src.output.pricing_adapter import MicrostructurePricingAdapter
-from src.output.shadow_ledger import record_shadow_tiers_for_match
+from src.output.shadow_ledger import record_shadow_tiers_for_match, record_st_proxy_shadow_for_match
 from src.process.microstructure import build_features
 
 logging.basicConfig(
@@ -213,6 +213,24 @@ def scan_once(
                 online_h2h=online_h2h,
                 cfg=cfg,
             )
+
+            # Isolated Spreads & Totals Main-Line Proxy shadow ledger (5..30m window, Rule B 2%..12%, NO live push)
+            if 5.0 <= mtt <= 30.0:
+                for st_mkt in ("spreads", "totals"):
+                    df_st = snaps_clean[snaps_clean["market_type"] == st_mkt]
+                    if not df_st.empty:
+                        online_st = filter_latest_poll_online_quotes(df_st, tolerance_sec=120.0)
+                        record_st_proxy_shadow_for_match(
+                            conn,
+                            match_id=match_id,
+                            tipoff_utc=m["tipoff_utc"],
+                            recorded_utc=now_iso,
+                            mins_to_tipoff=mtt,
+                            home_team=m["home_team"],
+                            away_team=m["away_team"],
+                            online_market_df=online_st,
+                            market_type=st_mkt,
+                        )
 
             # Pick best available quote among ONLINE soft/target books (fallback to sharp if none online)
             online_exec = online_h2h[online_h2h["book_tier"].isin(["soft", "target"])]

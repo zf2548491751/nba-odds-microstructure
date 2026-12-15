@@ -18,10 +18,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
+from scipy.optimize import brentq
+from scipy.stats import norm
 
 from src.input.devig import devig_two_way
 from src.input.nba_schedule_sync import to_chinese_team_name
+
+# Calibrated offline on 957 real NBA multi-line games (zero-leakage Expanding OOS)
+DEFAULT_ST_PROXY_SIGMA: dict[str, float] = {
+    "spreads": 14.20,
+    "totals": 17.85,
+}
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +75,32 @@ CREATE TABLE IF NOT EXISTS collector_runs (
 
 CREATE INDEX IF NOT EXISTS idx_collector_runs_utc
     ON collector_runs (run_utc);
+
+CREATE TABLE IF NOT EXISTS shadow_st_proxy_ledger (
+    match_id           TEXT NOT NULL,
+    market_type        TEXT NOT NULL CHECK(market_type IN ('spreads','totals')),
+    tipoff_utc         TEXT NOT NULL,
+    recorded_utc       TEXT NOT NULL,
+    entry_captured_utc TEXT NOT NULL,
+    mins_to_tipoff     REAL NOT NULL,
+    home_team          TEXT NOT NULL,
+    away_team          TEXT NOT NULL,
+    pin_main_line      REAL NOT NULL,
+    soft_main_line     REAL NOT NULL,
+    side               TEXT NOT NULL CHECK(side IN ('home','away','over','under')),
+    target_book        TEXT NOT NULL,
+    p_proxy            REAL NOT NULL,
+    sigma_used         REAL NOT NULL,
+    odds_recorded      REAL NOT NULL,
+    ev_recorded        REAL NOT NULL,
+    stake_amt          REAL NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','WON','LOST','PUSH','VOID')),
+    pnl_amt            REAL,
+    p_close_devig      REAL,
+    clv_pct            REAL,
+    close_tier         TEXT,
+    PRIMARY KEY (match_id, market_type)
+);
 """
 
 
@@ -406,3 +441,278 @@ def export_daily_review_csv(
     df.to_csv(target, index=False, encoding="utf-8-sig")
     logger.info("Exported %d shadow review rows to %s", len(df), target)
     return target
+
+
+# ---------------------------------------------------------------------------
+# Isolated Spreads & Totals Main-Line-Only Proxy Shadow Ledger
+# ---------------------------------------------------------------------------
+
+def _st_cond_win_prob(mu: float, sigma: float, threshold: float, is_integer: bool) -> float:
+    """Conditional P(Y > threshold | Y != threshold) with +/-0.5 continuity correction on integer lines."""
+    if not is_integer:
+        return float(np.clip(1.0 - norm.cdf((threshold - mu) / sigma), 1e-6, 1.0 - 1e-6))
+    p_win = float(1.0 - norm.cdf((threshold + 0.5 - mu) / sigma))
+    p_loss = float(norm.cdf((threshold - 0.5 - mu) / sigma))
+    denom = p_win + p_loss
+    if denom <= 1e-12:
+        return 0.5
+    return float(np.clip(p_win / denom, 1e-6, 1.0 - 1e-6))
+
+
+def compute_main_line_proxy_prob(
+    market_type: str,
+    l_pin: float,
+    p_pin_first: float,
+    l_soft: float,
+    sigma_hist: float | None = None,
+) -> float:
+    """
+    Convert Pinnacle's single main line (l_pin, p_pin_first) into an arbitrage-free
+    conditional win probability at a nearby soft-book main line l_soft.
+    """
+    p_clamped = float(np.clip(p_pin_first, 1e-5, 1.0 - 1e-5))
+    if abs(l_soft - l_pin) < 1e-9:
+        return p_clamped
+
+    sig = float(sigma_hist if sigma_hist is not None else DEFAULT_ST_PROXY_SIGMA.get(market_type, 15.0))
+    sig = max(sig, 1.0)
+    t_pin = -float(l_pin) if market_type == "spreads" else float(l_pin)
+    t_soft = -float(l_soft) if market_type == "spreads" else float(l_soft)
+    pin_is_int = abs(t_pin - round(t_pin)) < 1e-6
+    soft_is_int = abs(t_soft - round(t_soft)) < 1e-6
+
+    if not pin_is_int:
+        mu = t_pin + sig * float(norm.ppf(p_clamped))
+    else:
+        mu = float(
+            brentq(
+                lambda m: _st_cond_win_prob(m, sig, t_pin, True) - p_clamped,
+                t_pin - 6.0 * sig,
+                t_pin + 6.0 * sig,
+                xtol=1e-9,
+                maxiter=100,
+            )
+        )
+    return _st_cond_win_prob(mu, sig, t_soft, soft_is_int)
+
+
+def record_st_proxy_shadow_for_match(
+    conn: sqlite3.Connection,
+    *,
+    match_id: str,
+    tipoff_utc: str,
+    recorded_utc: str,
+    mins_to_tipoff: float,
+    home_team: str,
+    away_team: str,
+    online_market_df: pd.DataFrame,
+    market_type: str,
+    min_ev: float = 0.020,
+    max_ev: float = 0.120,
+    max_odds: float = 3.00,
+    max_line_diff: float = 2.0,
+    flat_stake: float = 100.0,
+) -> bool:
+    """
+    Record at most ONE virtual shadow bet per (match_id, market_type) in `shadow_st_proxy_ledger`
+    using the T-15m Main-Line-Only Proxy (Rule B: EV 2%..12%, odds <= 3.00, |L_soft - L_pin| <= 2.0).
+
+    STRICT ISOLATION: NEVER writes to paper_ledger, NEVER pushes realtime alerts, NEVER affects H2H breakers.
+    """
+    if market_type not in ("spreads", "totals"):
+        return False
+    if not (5.0 <= mins_to_tipoff <= 30.0):
+        return False
+    if online_market_df is None or online_market_df.empty:
+        return False
+
+    ensure_shadow_tables(conn)
+    df_valid = online_market_df[online_market_df["line_value"].notna()].copy()
+    if df_valid.empty:
+        return False
+
+    pin_df = df_valid[df_valid["bookmaker"] == "pinnacle"]
+    if pin_df.empty:
+        return False
+    # Pick most balanced online Pinnacle main line
+    pin_df = pin_df.assign(_bal=(pin_df["odds_home"] - pin_df["odds_away"]).abs())
+    pin_row = pin_df.sort_values(["_bal", "captured_utc"], ascending=[True, False]).iloc[0]
+    l_pin = float(pin_row["line_value"])
+    p_pin_first = float(devig_two_way(float(pin_row["odds_home"]), float(pin_row["odds_away"]))["p_power"])
+    pin_cap_ts = pd.Timestamp(pin_row["captured_utc"])
+
+    soft_df = df_valid[df_valid["book_tier"] == "soft"]
+    if soft_df.empty:
+        return False
+
+    sigma_used = float(DEFAULT_ST_PROXY_SIGMA[market_type])
+    side_names = ("home", "away") if market_type == "spreads" else ("over", "under")
+
+    best_cand: dict[str, Any] | None = None
+    best_ev = -1e9
+
+    for bm, grp in soft_df.groupby("bookmaker", sort=False):
+        g = grp.assign(_bal=(grp["odds_home"] - grp["odds_away"]).abs())
+        s_row = g.sort_values(["_bal", "captured_utc"], ascending=[True, False]).iloc[0]
+        l_soft = float(s_row["line_value"])
+        if abs(l_soft - l_pin) > max_line_diff + 1e-6:
+            continue
+        p_first = compute_main_line_proxy_prob(market_type, l_pin, p_pin_first, l_soft, sigma_used)
+        p_second = 1.0 - p_first
+        o_first = float(s_row["odds_home"])
+        o_second = float(s_row["odds_away"])
+        s_cap_ts = pd.Timestamp(s_row["captured_utc"])
+        entry_cap_ts = max(pin_cap_ts, s_cap_ts)
+        entry_cap_iso = entry_cap_ts.tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ") if entry_cap_ts.tzinfo else entry_cap_ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        for sname, pm, o_exec in ((side_names[0], p_first, o_first), (side_names[1], p_second, o_second)):
+            ev = pm * o_exec - 1.0
+            if min_ev <= ev <= max_ev and o_exec <= max_odds and ev > best_ev:
+                best_ev = ev
+                best_cand = {
+                    "match_id": match_id,
+                    "market_type": market_type,
+                    "tipoff_utc": tipoff_utc,
+                    "recorded_utc": recorded_utc,
+                    "entry_captured_utc": entry_cap_iso,
+                    "mins_to_tipoff": float(mins_to_tipoff),
+                    "home_team": home_team,
+                    "away_team": away_team,
+                    "pin_main_line": l_pin,
+                    "soft_main_line": l_soft,
+                    "side": sname,
+                    "target_book": str(bm),
+                    "p_proxy": float(pm),
+                    "sigma_used": sigma_used,
+                    "odds_recorded": o_exec,
+                    "ev_recorded": float(ev),
+                    "stake_amt": float(flat_stake),
+                }
+
+    if best_cand is None:
+        return False
+
+    with conn:
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO shadow_st_proxy_ledger (
+                match_id, market_type, tipoff_utc, recorded_utc, entry_captured_utc,
+                mins_to_tipoff, home_team, away_team, pin_main_line, soft_main_line,
+                side, target_book, p_proxy, sigma_used, odds_recorded, ev_recorded,
+                stake_amt, status
+            )
+            VALUES (
+                :match_id, :market_type, :tipoff_utc, :recorded_utc, :entry_captured_utc,
+                :mins_to_tipoff, :home_team, :away_team, :pin_main_line, :soft_main_line,
+                :side, :target_book, :p_proxy, :sigma_used, :odds_recorded, :ev_recorded,
+                :stake_amt, 'OPEN'
+            )
+            """,
+            best_cand,
+        )
+    return cur.rowcount > 0
+
+
+def settle_st_proxy_shadow_ledger(conn: sqlite3.Connection) -> int:
+    """
+    Settle OPEN `shadow_st_proxy_ledger` rows against completed NBA final scores.
+
+    CRITICAL INTEGRITY RULES:
+    1. Integer-line Push settles as status='PUSH', pnl_amt=0.0 (refund).
+    2. Anti-Fake-CLV Guard: ONLY computes CLV when a pre-game Pinnacle snapshot exists
+       with captured_utc STRICTLY LATER than entry_captured_utc (`captured_utc > entry_captured_utc`).
+       If no later closing snapshot exists, forces p_close_devig=NULL, clv_pct=NULL,
+       close_tier='single_snapshot_no_close' (NEVER self-validates entry snapshot as close!).
+    """
+    ensure_shadow_tables(conn)
+    pending = conn.execute(
+        """
+        SELECT s.*, m.home_score, m.away_score
+          FROM shadow_st_proxy_ledger s
+          JOIN matches m ON s.match_id = m.match_id
+         WHERE s.status = 'OPEN'
+           AND m.home_score IS NOT NULL
+           AND m.away_score IS NOT NULL
+        """
+    ).fetchall()
+
+    settled = 0
+    with conn:
+        for r in pending:
+            mtype = str(r["market_type"])
+            side = str(r["side"])
+            l_soft = float(r["soft_main_line"])
+            hs = int(r["home_score"])
+            aws = int(r["away_score"])
+            stake = float(r["stake_amt"])
+            odds = float(r["odds_recorded"])
+            sigma_used = float(r["sigma_used"])
+
+            if mtype == "spreads":
+                margin = (hs + l_soft) - aws
+                is_first = side == "home"
+            else:
+                margin = (hs + aws) - l_soft
+                is_first = side == "over"
+
+            if abs(margin) < 1e-9:
+                status = "PUSH"
+                pnl = 0.0
+            else:
+                won = (margin > 0.0) if is_first else (margin < 0.0)
+                status = "WON" if won else "LOST"
+                pnl = stake * (odds - 1.0) if won else -stake
+
+            # Anti-Fake-CLV Guard: require Pinnacle snapshot STRICTLY AFTER entry_captured_utc
+            close_row = conn.execute(
+                """
+                SELECT captured_utc, line_value, odds_home, odds_away
+                  FROM odds_snapshots
+                 WHERE match_id = ?
+                   AND market_type = ?
+                   AND bookmaker = 'pinnacle'
+                   AND is_suspended = 0
+                   AND line_value IS NOT NULL
+                   AND captured_utc > ?
+                 ORDER BY mins_to_tipoff ASC, captured_utc DESC
+                 LIMIT 1
+                """,
+                (r["match_id"], mtype, str(r["entry_captured_utc"])),
+            ).fetchone()
+
+            p_close_side: float | None = None
+            clv_pct: float | None = None
+            if close_row is None:
+                close_tier = "single_snapshot_no_close"
+            else:
+                l_close = float(close_row["line_value"])
+                p_close_first = float(
+                    devig_two_way(float(close_row["odds_home"]), float(close_row["odds_away"]))["p_power"]
+                )
+                if abs(l_close - l_soft) < 1e-6:
+                    p_close_side = p_close_first if is_first else (1.0 - p_close_first)
+                    clv_pct = float(p_close_side * odds - 1.0)
+                    close_tier = "exact_close"
+                elif abs(l_close - l_soft) <= 2.0 + 1e-6:
+                    p_first_prox = compute_main_line_proxy_prob(mtype, l_close, p_close_first, l_soft, sigma_used)
+                    p_close_side = p_first_prox if is_first else (1.0 - p_first_prox)
+                    clv_pct = float(p_close_side * odds - 1.0)
+                    close_tier = "proxy_close"
+                else:
+                    close_tier = "unmatched"
+
+            conn.execute(
+                """
+                UPDATE shadow_st_proxy_ledger
+                   SET status        = ?,
+                       pnl_amt       = ?,
+                       p_close_devig = ?,
+                       clv_pct       = ?,
+                       close_tier    = ?
+                 WHERE match_id = ? AND market_type = ?
+                """,
+                (status, pnl, p_close_side, clv_pct, close_tier, r["match_id"], mtype),
+            )
+            settled += 1
+    logger.info("Settled %d shadow_st_proxy_ledger rows.", settled)
+    return settled

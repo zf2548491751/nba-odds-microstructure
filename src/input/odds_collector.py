@@ -11,6 +11,7 @@ Implements AI_AGENT_SPEC v2.0 Section 1.1 [IN-1] + Testing-Phase Patch:
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
 from abc import ABC, abstractmethod
@@ -274,6 +275,7 @@ def parse_odds_api_events(
     captured_utc: datetime,
     cfg: dict[str, Any],
     sport_key: str = "basketball_nba",
+    allowed_markets_override: Sequence[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
     """
     Convert raw The Odds API events into canonical `matches` and `odds_snapshots` records.
@@ -283,7 +285,11 @@ def parse_odds_api_events(
     """
     cap_dt = captured_utc.astimezone(timezone.utc) if captured_utc.tzinfo else captured_utc.replace(tzinfo=timezone.utc)
     cap_iso = to_utc_iso(cap_dt)
-    allowed_markets = set(cfg.get("league", {}).get("markets", ["h2h"]))
+    allowed_markets = set(
+        allowed_markets_override
+        if allowed_markets_override is not None
+        else cfg.get("league", {}).get("markets", ["h2h"])
+    )
     odds_fmt = cfg.get("league", {}).get("odds_format", "decimal")
     live_exclude = float(cfg.get("polling_tiers_minutes", {}).get("live_exclude", 0))
 
@@ -436,17 +442,17 @@ class OddsCollector(BaseOddsProvider):
 
         raise OddsAPIError(f"Network failed after {self.max_retries} retries: {last_err}")
 
-    def build_odds_request_params(self) -> dict[str, Any]:
+    def build_odds_request_params(self, markets_override: Sequence[str] | None = None) -> dict[str, Any]:
         """
         Build /odds query params.
         FREE-TIER RULE: Disables regions="eu,us" and uses bookmakers (<=10 books = 1 region).
         """
         league_cfg = self.cfg.get("league", {})
-        markets = ",".join(league_cfg.get("markets", ["h2h"]))
+        mkts = list(markets_override) if markets_override is not None else list(league_cfg.get("markets", ["h2h"]))
         bookmakers = get_configured_bookmakers(self.cfg)
         return {
             "bookmakers": ",".join(bookmakers),
-            "markets": markets,
+            "markets": ",".join(mkts),
             "oddsFormat": league_cfg.get("odds_format", "decimal"),
             "dateFormat": "iso",
         }
@@ -455,9 +461,13 @@ class OddsCollector(BaseOddsProvider):
         """FREE endpoint (/events, 0 credits): pre-flight check for upcoming games + quota header."""
         return self._get_json(f"/sports/{sport_key}/events", {"dateFormat": "iso"})
 
-    def fetch_odds(self, sport_key: str) -> tuple[list[dict[str, Any]], dict[str, str | None]]:
-        """Paid /odds endpoint using bookmakers (<=10, no regions) & configured markets."""
-        params = self.build_odds_request_params()
+    def fetch_odds(
+        self,
+        sport_key: str,
+        markets_override: Sequence[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, str | None]]:
+        """Paid /odds endpoint using bookmakers (<=10, no regions) & configured/gated markets."""
+        params = self.build_odds_request_params(markets_override=markets_override)
         return self._get_json(f"/sports/{sport_key}/odds", params)
 
     def fetch_scores(
@@ -553,13 +563,84 @@ class OddsCollector(BaseOddsProvider):
                     logger.info("No upcoming pre-game events for %s; skipping /odds (0 credits spent).", sport)
                     continue
 
+                # Sync upcoming schedule from FREE /events into matches (0 credits) so weekly digest slate stays complete
+                for ev in pregame_events:
+                    if ev.get("id") and ev.get("commence_time") and ev.get("home_team") and ev.get("away_team"):
+                        tip_dt = parse_utc_iso(ev["commence_time"])
+                        upsert_match(
+                            conn,
+                            {
+                                "match_id": str(ev["id"]),
+                                "league": sport,
+                                "season": infer_nba_season(tip_dt),
+                                "tipoff_utc": to_utc_iso(tip_dt),
+                                "home_team": normalize_nba_team(ev["home_team"]),
+                                "away_team": normalize_nba_team(ev["away_team"]),
+                                "home_score": None,
+                                "away_score": None,
+                                "home_win": None,
+                            },
+                        )
+                conn.commit()
+
+                # Plan A Two-Tier Pre-Game Quota Gate (controls monthly burn <= ~412 Credits):
+                #   Tier 1 (H2H):            only call /odds if any game has 0 < mtt <= 30m
+                #   Tier 2 (Spreads/Totals): attach spreads,totals if any unpolled game has 5m <= mtt <= 25m (once/match)
+                league_cfg = self.cfg.get("league", {})
+                h2h_gate_max_mtt = float(league_cfg.get("h2h_gate_max_mtt", 30.0))
+                st_gate_min_mtt = float(league_cfg.get("st_gate_min_mtt", 5.0))
+                st_gate_max_mtt = float(league_cfg.get("st_gate_max_mtt", 25.0))
+                st_extra_markets = list(league_cfg.get("st_shadow_markets", ["spreads", "totals"]))
+
+                h2h_eligible = [
+                    ev
+                    for ev in pregame_events
+                    if live_exclude < (parse_utc_iso(ev["commence_time"]) - captured_utc).total_seconds() / 60.0 <= h2h_gate_max_mtt
+                ]
+                if not h2h_eligible:
+                    logger.info(
+                        "No %s games within <=%.0fm H2H pre-game gate (next game > %.0fm); skipping /odds (0 credits).",
+                        sport,
+                        h2h_gate_max_mtt,
+                        h2h_gate_max_mtt,
+                    )
+                    continue
+
+                from src.output.shadow_ledger import get_kv_state, set_kv_state
+
+                polled_raw = get_kv_state(conn, "st_polled_match_ids")
+                st_polled_list: list[str] = json.loads(polled_raw) if polled_raw else []
+                st_polled_set = set(st_polled_list)
+
+                st_new_ids = [
+                    str(ev["id"])
+                    for ev in pregame_events
+                    if st_gate_min_mtt <= (parse_utc_iso(ev["commence_time"]) - captured_utc).total_seconds() / 60.0 <= st_gate_max_mtt
+                    and str(ev["id"]) not in st_polled_set
+                ]
+
+                base_markets = list(league_cfg.get("markets", ["h2h"]))
+                req_markets = list(base_markets)
+                attach_st = bool(st_new_ids and st_extra_markets)
+                if attach_st:
+                    for em in st_extra_markets:
+                        if em not in req_markets:
+                            req_markets.append(em)
+
                 # Step 2: Paid /odds call (<=10 bookmakers, no regions)
                 called_odds_endpoint = True
-                events, quota = self.fetch_odds(sport)
+                if attach_st:
+                    events, quota = self.fetch_odds(sport, markets_override=req_markets)
+                else:
+                    events, quota = self.fetch_odds(sport)
                 last_quota = quota
 
                 matches_rows, snap_rows, skipped_live = parse_odds_api_events(
-                    events, captured_utc, self.cfg, sport_key=sport
+                    events,
+                    captured_utc,
+                    self.cfg,
+                    sport_key=sport,
+                    allowed_markets_override=req_markets,
                 )
                 for m in matches_rows:
                     upsert_match(conn, m)
@@ -571,6 +652,10 @@ class OddsCollector(BaseOddsProvider):
                     poll_interval_minutes=effective_interval,
                     gap_multiplier=self.dedup_gap_multiplier,
                 )
+                if attach_st:
+                    st_polled_list.extend(st_new_ids)
+                    # Keep bounded history of last 500 polled match_ids
+                    set_kv_state(conn, "st_polled_match_ids", json.dumps(st_polled_list[-500:]))
                 conn.commit()
 
                 total_matches += len(matches_rows)

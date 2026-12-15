@@ -35,7 +35,12 @@ from src.input.nba_schedule_sync import normalize_nba_team
 from src.input.odds_collector import parse_utc_iso
 from src.output.ledger_and_risk import settle_finished_bets
 from src.output.monitoring import settle_clv_for_bets
-from src.output.shadow_ledger import export_daily_review_csv, set_kv_state, settle_shadow_ledger
+from src.output.shadow_ledger import (
+    export_daily_review_csv,
+    set_kv_state,
+    settle_shadow_ledger,
+    settle_st_proxy_shadow_ledger,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("postgame_backfill")
@@ -128,6 +133,7 @@ def run_postgame_backfill(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, in
         bets_settled = settle_finished_bets(conn)
         clv_settled = settle_clv_for_bets(conn)
         shadow_settled = settle_shadow_ledger(conn)
+        st_proxy_settled = settle_st_proxy_shadow_ledger(conn)
         export_daily_review_csv(conn, ROOT_DIR / "data" / "daily_review_ledger.csv")
 
         bj_date = (now_dt + timedelta(hours=8)).strftime("%Y-%m-%d")
@@ -149,6 +155,7 @@ def run_postgame_backfill(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, in
         "bets_settled": bets_settled,
         "clv_settled": clv_settled,
         "shadow_settled": shadow_settled,
+        "st_proxy_settled": st_proxy_settled,
     }
     logger.info("Post-game backfill complete: %s", summary)
     return summary

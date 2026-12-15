@@ -24,6 +24,9 @@
 | **中盘走势可预测性（T-6h / T-3h）** | 剔除收盘让分线选择偏差泄露后，纯 H2H 特征预测未来 Pinnacle 收盘位移的样本外相关系数仅 **$r = 0.005 \sim 0.039$**（接近随机游走）。 | 无法靠 H2H 盘口动量稳定提前预判 Pinnacle 走向；不采用中盘趋势博弈。 |
 | **EV 边际收益拆解（2%~3% 区间）** | 在 T-6h / T-3h / T-1h / T-30m / T-15m 五个时间切片中，**EV 2%~3%** 边际区间的平均 CLV 全为负值（被去水误差与盘口噪声吞噬）。 | 放弃 `min_ev=0.02`（规则 B），收紧门槛至 **`min_ev=0.03`**（规则 C）。 |
 | **【规则 C】跨盘扫货与死盘排雷（T-30m）** | 原始 35 笔均 CLV **+6.56%** / 平推 ROI **+34.74%**（`perm_p_vs_fair = 0.0291`）；剔除疑似死盘后 **27 笔活盘**均 CLV **+6.78%** / 平推 ROI **+38.85%**；最严活盘筛选 **21 笔**均 CLV **+7.58%** / 平推 ROI **+44.43%**（$p = 0.0383$）。 | 采纳【规则 C】并硬编码实盘“在线报价防死盘锁”，核心贡献软盘为 **Bet365** 与 **Unibet**。 |
+| **让分/大小分多线大考（957 场）** | 新建零泄露多线库 `data/oddspapi_nba_multiline_history.db`（450 万条快照，`[1.50, 2.80]` + 赛前 12h 因果覆盖窗）；4 组 T-30m/T-15m Walk-Forward 残差 LightGBM **4/4 `GATE_PASS = False`**；跨盘错价 **100% 来自 `Pin-Alt-to-Soft-Main`**（移线滞后），收紧至因果 `Fresh_15m` 后事后活盘率达 **75%~89%**，`totals T-15m Rule_B` 达 `n=32, exact_CLV=+3.20%, ROI=+30.94%, p=0.0366`。 | 继续硬锁定 `use_residual_booster: false`；确认让分/大小分 Alpha 同样来自临场跨盘滞后。 |
+| **纯主盘半分数换算代理（T-15m）** | 仅用 Pinnacle 单主盘 + Expanding 历史误差 $\hat{\sigma}_{\text{hist}}$（带整数盘 $\pm 0.5$ 连续性修正，$|L_{\text{soft}}-L_{\text{pin}}|\le 2.0$）：`totals` 拟合 `MAE=0.12%`、**Precision 100%**（`n=10, exact_CLV=+3.85%, ROI=+33.9%`）；`spreads` `MAE=0.46%`、**Precision 60%~75%**（`Fresh_30m Rule_B`: `n=8, exact_CLV=+5.10%, ROI=+67.9%, p=0.026`）。 | 采纳低成本落地路线：零新增副盘 API 费用，将 T-15m 纯主盘代理（`Rule_B min_ev=0.02` + 在线防死盘锁）接入**物理隔离影子复盘表**实测。 |
+| **中盘走势预测证伪（T-6h/3h/1h）** | 957 场 Expanding WF 检验跨玩法 H2H 背离 + Steam 脉冲 + 跳线压力：主盘标签跳线 $\Delta L$ 可预测（$r=0.11\sim0.15$，Top 20% 方向命中率 **64%~73%**），但**固定盘口线真实概率位移 $\Delta p$ 为随机游走**（$r \in [-0.05, +0.08]$，因 `line_pressure` 已被当前赔率提前 Price-in），纯趋势与双信号叠加实战回测全线负 CLV。 | **正式彻底放弃“纯盘口中盘走势预测”路线**；纯盘口体系专注临场跨盘滞后错价，未来若要做中盘博弈须引入外部伤病/首发事件流。 |
 
 ---
 
@@ -146,6 +149,8 @@
 
 | 日期 | 版本 / Commit | 变更摘要 | 测试状态 |
 |---|---|---|---|
+| 2026-12-15 | `v2.6-st-proxy-shadow` | 上线【方案 A】两级临场门控（`H2H <= 30m` + `Spreads/Totals 5~25m` 单场限 1 次，月耗压至 ~412 Cr）、`line_value` 兼容去重、物理隔离表 `shadow_st_proxy_ledger`（T-15m 纯主盘代理 Rule B + 防单快照假 CLV 守卫 + 整数盘 Push 退本）及周报代理影子汇总行 | 46/46 PASSED |
+| 2026-12-15 | `v2.5-st-research` | 完成 957 场多线 `spreads`/`totals` 离线大考（4/4 `GATE_PASS=False`）、中盘走势预测证伪（$\Delta L$ 可预测但 $\Delta p$ 随机游走）及 T-15m 纯主盘半分数换算代理验证（`totals` 100% / `spreads` 60%~75% Precision），定调低成本影子表接入路线 | 43/43 PASSED |
 | 2026-12-15 | `v2.5-weekly-digest` | 将早 9 点早报升级为**每周六晚 7 点（19:00 BJ / 11:00 UTC）周报**（近 7 日三色复盘 + 明日赛程 + 过去 7 天云端体检），并将 `nba_collector.yml` 每日赛后结算/备份调整至 `11:07 UTC`（19:07 BJ）且先结算后发周报 | 36/36 PASSED |
 | 2026-12-15 | `v2.4-cron-fix` | 拆分 `nba_collector.yml` 标准 cron（`21-23` 与 `0-4` 分列）并取消 `daily_digest.py` 早报 3 小时上界（09:00 BJ 后当日首次有效扫描即发、靠 `daily_digest_sent_date` 严格去重），防 Actions 调度延迟漏发 | 36/36 PASSED |
 | 2026-12-15 | `v2.4-docs` | 新增标准化项目交接档案 `PROJECT_CONTEXT.md` 与本地编程 AI 操作规范 `AGENTS.md` | 36/36 PASSED |
