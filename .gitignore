@@ -26,6 +26,8 @@ data/edge_landscape_report.json
 data/spreads_totals_edge_report.json
 data/spreads_totals_backtest_report.json
 data/midgame_movement_report.json
+experiments/direct_outcome_model/outputs/
+experiments/simple_ensemble_predictor/outputs/
 
 # Large raw datasets, caches, reference clones, and trained binary models
 data/raw/

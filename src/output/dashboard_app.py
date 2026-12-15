@@ -602,8 +602,8 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
-    # ---- 7 个核心监控页签 ----
-    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(
+    # ---- 8 个核心监控页签 ----
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs(
         [
             "⚡ 极简投注面板",
             "💰 纸面账本与 CLV",
@@ -612,6 +612,7 @@ def main() -> None:
             "🧪 模型体检与回测",
             "📐 让分/大小分模拟",
             "🎟️ 竞彩22点模拟",
+            "🏀 趣味交叉预测",
         ]
     )
 
@@ -1519,6 +1520,152 @@ def main() -> None:
                 best_ev_txt = ", ".join(f"{lg['side']} EV={lg['leg_ev']*100:+.2f}%{' ⚠️' if lg['verify_flag'] else ''}" for lg in legs_eval)
                 st.success(f"✅ 折算完成：{best_ev_txt}｜新写入 {len(tks)} 票到 shadow_sporttery_ledger")
                 st.rerun()
+
+    # =========================================================================
+    # TAB 8: 🏀 趣味交叉预测（纯比分/赛程简易三模型 + 物理隔离娱乐模拟盘，零微信推送）
+    # =========================================================================
+    with tab8:
+        st.markdown(
+            "### 🏀 趣味交叉预测（A/B/C 三模型对比 + 融合模型 D｜物理隔离娱乐盘）\n"
+            "<span style='color:#64748b;font-size:13px'>"
+            "零额外付费接口、零微信/Bark 打扰推送；独立读取沙盒报告 <code>experiments/simple_ensemble_predictor/outputs/</code>，"
+            "与主账本 <code>paper_ledger</code> 及实盘风控 100% 物理隔离。"
+            "</span>",
+            unsafe_allow_html=True,
+        )
+
+        ent_dir = ROOT_DIR / "experiments" / "simple_ensemble_predictor" / "outputs"
+        ent_json_path = ent_dir / "entertainment_report.json"
+        ent_latest_csv = ent_dir / "match_predictions_latest.csv"
+        ent_ledger_csv = ent_dir / "entertainment_ledger.csv"
+
+        if not ent_json_path.exists():
+            st.info(
+                "📂 尚未检测到趣味交叉预测的本地沙盒报告。\n\n"
+                "请在终端运行以下命令生成 957 场历史交叉对比与娱乐模拟复盘（0 外部 API 消耗）：\n"
+                "```powershell\n"
+                "& 'E:\\conda_envs\\aedrl\\python.exe' experiments/simple_ensemble_predictor/entertainment_pipeline.py\n"
+                "```"
+            )
+        else:
+            try:
+                ent_rep = json.loads(ent_json_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                st.error(f"读取娱乐报告失败：{exc}")
+                ent_rep = None
+
+            if ent_rep:
+                ent_led_sum = ent_rep.get("entertainment_ledger_summary", {})
+                s1 = ent_led_sum.get("CONSENSUS_3OF3", {})
+                s2 = ent_led_sum.get("MODEL_D_MAIN", {})
+                c3_stats = ent_rep.get("consensus_3of3_stats", {})
+
+                k1, k2, k3, k4 = st.columns(4)
+                _kpi_card(
+                    k1,
+                    "样本外检验场次 (OOS)",
+                    f"{ent_rep.get('oos_games', 0)} 场",
+                    f"全量 {ent_rep.get('total_matches', 0)} 场（前 {ent_rep.get('warmup_games', 150)} 场预热）",
+                )
+                _kpi_card(
+                    k2,
+                    "策略1：3/3 全票精选净值",
+                    f"¥{s1.get('final_bankroll', 10000.0):,.0f}",
+                    f"{s1.get('n_bets', 0)}单｜胜率 {s1.get('hit_rate_ex_push', 0.0)*100:.1f}%｜ROI {s1.get('flat_roi', 0.0)*100:+.2f}%",
+                )
+                _kpi_card(
+                    k3,
+                    "策略2：模型D全赛程主推净值",
+                    f"¥{s2.get('final_bankroll', 10000.0):,.0f}",
+                    f"{s2.get('n_bets', 0)}单｜胜率 {s2.get('hit_rate_ex_push', 0.0)*100:.1f}%｜ROI {s2.get('flat_roi', 0.0)*100:+.2f}%",
+                )
+                h2h_c3 = c3_stats.get("h2h", {})
+                _kpi_card(
+                    k4,
+                    "独赢 3/3 全票一致命中率",
+                    f"{h2h_c3.get('hit_rate_3of3', 0.0)*100:.1f}%",
+                    f"共 {h2h_c3.get('n_unanimous_3of3', 0)} 场（占比 {h2h_c3.get('share_of_games', 0.0)*100:.1f}%）",
+                )
+
+                # 1. 历史猜对率排行榜（A vs B vs C vs D vs Pinnacle）
+                st.markdown("#### 🏆 历史猜对率排行榜（模型 A vs B vs C vs D vs Pinnacle 基准）")
+                lb_data = ent_rep.get("leaderboard", {})
+                mkt_names = {"h2h": "独赢 (H2H)", "spreads": "让分 (Spreads)", "totals": "大小分 (Totals)"}
+                lb_rows = []
+                for mkt_k in ("h2h", "spreads", "totals"):
+                    mb = lb_data.get(mkt_k, {})
+                    c3m = c3_stats.get(mkt_k, {})
+                    if not mb:
+                        continue
+                    lb_rows.append(
+                        {
+                            "玩法赛道": mkt_names[mkt_k],
+                            "模型A (进阶Elo+体能)": f"{mb.get('A', {}).get('accuracy', 0)*100:.1f}%",
+                            "模型B (主客拆分+节奏)": f"{mb.get('B', {}).get('accuracy', 0)*100:.1f}%",
+                            "模型C (SOS毕达+波动率)": f"{mb.get('C', {}).get('accuracy', 0)*100:.1f}%",
+                            "模型D (融合模型)": f"{mb.get('D', {}).get('accuracy', 0)*100:.1f}%",
+                            "Pinnacle 市场基准": f"{mb.get('sharp', {}).get('accuracy', 0)*100:.1f}%",
+                            "3/3全票命中率": f"{c3m.get('hit_rate_3of3', 0)*100:.1f}% ({c3m.get('n_unanimous_3of3', 0)}场)",
+                        }
+                    )
+                if lb_rows:
+                    st.dataframe(pd.DataFrame(lb_rows), width="stretch", hide_index=True)
+
+                # 2. 娱乐模拟账本净值曲线（策略1 vs 策略2）
+                if ent_ledger_csv.exists():
+                    st.markdown("#### 📈 娱乐模拟账户净值曲线（初始本金 ¥10,000，平推 ¥100/单，Push 退本计 0）")
+                    ent_led_df = pd.read_csv(ent_ledger_csv)
+                    ent_settled = ent_led_df[ent_led_df["status"].isin(["WON", "LOST", "PUSH"])].copy()
+                    if not ent_settled.empty:
+                        ent_settled["策略"] = ent_settled["strategy"].map(
+                            {
+                                "CONSENSUS_3OF3": "策略1: 3/3全票精选",
+                                "MODEL_D_MAIN": "策略2: 模型D综合主推",
+                            }
+                        ).fillna(ent_settled["strategy"])
+                        ent_settled["序号"] = ent_settled.groupby("策略").cumcount() + 1
+                        ent_chart = (
+                            alt.Chart(ent_settled)
+                            .mark_line(strokeWidth=2.3)
+                            .encode(
+                                x=alt.X("序号:Q", title="已结算模拟注单序号"),
+                                y=alt.Y("bankroll_after:Q", title="娱乐账户净值 (¥)", scale=alt.Scale(zero=False)),
+                                color=alt.Color("策略:N", title="策略"),
+                                tooltip=["策略", "market_type", "side", "odds", "status", "pnl_amt", "bankroll_after"],
+                            )
+                            .properties(height=260)
+                        )
+                        base_rule = (
+                            alt.Chart(pd.DataFrame({"y": [10000.0]}))
+                            .mark_rule(strokeDash=[5, 5], color="#94a3b8")
+                            .encode(y="y:Q")
+                        )
+                        st.altair_chart(ent_chart + base_rule, width="stretch")
+
+                # 3. 最新赛程三模型交叉对比表与大白话分析总结
+                st.markdown("#### 🔎 最新赛程三模型交叉对比与大白话归因")
+                if ent_latest_csv.exists():
+                    lat_df = pd.read_csv(ent_latest_csv).tail(20).iloc[::-1].copy()
+                    disp_rows = []
+                    for r in lat_df.itertuples(index=False):
+                        a_zh = to_chinese_team_name(str(r.away_team))
+                        h_zh = to_chinese_team_name(str(r.home_team))
+                        score_str = f"{int(r.away_score)}-{int(r.home_score)}" if pd.notna(r.home_score) else "未赛"
+                        sp_l = f"{float(r.line_spreads):+.1f}" if pd.notna(r.line_spreads) else "—"
+                        tot_l = f"{float(r.line_totals):.1f}" if pd.notna(r.line_totals) else "—"
+                        disp_rows.append(
+                            {
+                                "日期": str(r.tipoff_utc)[:10],
+                                "对阵 (客 @ 主)": f"{a_zh} @ {h_zh}",
+                                "比分": score_str,
+                                "A/B/C/D 主胜率": f"{r.p_h2h_A*100:.0f}% / {r.p_h2h_B*100:.0f}% / {r.p_h2h_C*100:.0f}% / {r.p_h2h_D*100:.0f}%",
+                                "独赢共识": "🟢 3/3" if int(r.consensus_h2h) == 3 else "🟡 2/1",
+                                "让分线 / 预期分差D": f"{sp_l} / {float(r.margin_D):+.1f}",
+                                "总分线 / 预期总分D": f"{tot_l} / {float(r.total_D):.1f}",
+                                "大白话归因分析": str(r.summary_zh),
+                            }
+                        )
+                    st.dataframe(pd.DataFrame(disp_rows), width="stretch", hide_index=True)
 
 
 if __name__ == "__main__":

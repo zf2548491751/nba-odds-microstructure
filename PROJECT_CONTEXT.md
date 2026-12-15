@@ -149,6 +149,7 @@
 
 | 日期 | 版本 / Commit | 变更摘要 | 测试状态 |
 |---|---|---|---|
+| 2026-12-15 | `v2.9-entertainment-ensemble` | 升级物理隔离【NBA 趣味多模型交叉预测与娱乐模拟盘】：`models_abc.py` 新增 4天3战/≥3连客疲惫、主客场拆分净胜分与 EWM 节奏、SOS 毕达哥拉斯+球队波动率；新增 `entertainment_pipeline.py`（A/B/C/D 同场交叉对比、大白话中文归因、独立沙盒表 `shadow_entertainment_ensemble_ledger` 策略1/策略2、免费 ESPN 结算及 Markdown/CSV 复盘）；在 `dashboard_app.py` 新增静默第 8 页签【🏀 趣味交叉预测】（零微信推送、零额外付费 API） | 57/57 PASSED |
 | 2026-12-15 | `v2.8-sporttery-shadow` | 新增物理隔离【竞彩篮球 22:00 模拟盘】：补齐 `sporttery_client.py` 大小分(`hilo`)/单固标记/停售时间与手动兜底；新增 `shadow_sporttery_ledger`（独立 10,000 本金、2 元向下取整、5.5 分大移线代理折算、`>15%` 伤停复核标、真单固/2串1/照妖镜对照组 + 防假 CLV 守卫）、本地 `run_sporttery_2140.py`（OddsPapi 免费配额≤200/月 + 21:42 专属去重推送）、赛后 CSV 导出及看板第 7 页签 | 53/53 PASSED |
 | 2026-12-15 | `v2.7-st-account2` | 将让分/大小分影子表升级为完整【独立二号模拟盘】：向后兼容迁移 1/8 凯利（单场≤1.5%/单日≤8.0%）与实盘滑点字段、新增【📐 让分/大小分模拟】4 行专属去重实时推送、赛后独立 CSV 导出、周六周报最多 5 条逐笔明细展开，以及中文看板第 6 页签与一键记录实盘滑点 | 49/49 PASSED |
 | 2026-12-15 | `v2.6-st-proxy-shadow` | 上线【方案 A】两级临场门控（`H2H <= 30m` + `Spreads/Totals 5~25m` 单场限 1 次，月耗压至 ~412 Cr）、`line_value` 兼容去重、物理隔离表 `shadow_st_proxy_ledger`（T-15m 纯主盘代理 Rule B + 防单快照假 CLV 守卫 + 整数盘 Push 退本）及周报代理影子汇总行 | 46/46 PASSED |
