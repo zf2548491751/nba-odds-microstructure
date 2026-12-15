@@ -8,6 +8,8 @@ on:
     # Post-game settlement & Sat 19:07 BJ weekly digest (UTC 11:07) + patrol (UTC 17:15) (2 runs/day)
     - cron: "7 11 * * *"
     - cron: "15 17 * * *"
+    # Temporary one-shot schedule test (2026-12-15 12:13 BJ / 04:13 UTC)
+    - cron: "13 4 15 12 *"
   workflow_dispatch:
     inputs:
       backfill:
