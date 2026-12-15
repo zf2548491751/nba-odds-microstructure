@@ -2,8 +2,9 @@ name: NBA Cloud Collector & Paper Scanner
 
 on:
   schedule:
-    # NBA active hours: every 20 minutes from UTC 21:00 to 04:47 (24 runs/day)
-    - cron: "7,27,47 21-23,0-4 * * *"
+    # NBA active hours: UTC 21:00-23:47 and 00:07-04:47 (24 runs/day)
+    - cron: "7,27,47 21-23 * * *"
+    - cron: "7,27,47 0-4 * * *"
     # Post-game settlement (UTC 12:15) & mid-day patrol (UTC 17:15) (2 runs/day)
     - cron: "15 12,17 * * *"
   workflow_dispatch:
