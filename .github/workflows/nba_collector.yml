@@ -66,8 +66,9 @@ jobs:
         env:
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
           ODDSPAPI_API_KEY: ${{ secrets.ODDSPAPI_API_KEY }}
-          BARK_PUSH_URL: ${{ secrets.BARK_PUSH_URL }}
-          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          # [TEMP MUTED] 临时关闭所有推送（保持云端定时采集/结算/扫描运行），后续恢复时取消下面两行注释即可
+          # BARK_PUSH_URL: ${{ secrets.BARK_PUSH_URL }}
+          # PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           MANUAL_BACKFILL: ${{ inputs.backfill }}
         run: |
           python scripts/run_collector.py --once
