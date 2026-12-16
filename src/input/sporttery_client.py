@@ -18,6 +18,7 @@ from typing import Any
 
 import requests
 
+from src.input.euroleague_client import normalize_euroleague_team
 from src.input.nba_schedule_sync import NBA_TEAM_ZH_MAP, normalize_nba_team
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,19 @@ logger = logging.getLogger(__name__)
 SPORTTERY_NBA_URL = (
     "https://webapi.sporttery.cn/gateway/jc/basketball/getMatchListV1.qry"
     "?clientCode=3001&leagueId=1"
+)
+SPORTTERY_ALL_BASKETBALL_URL = (
+    "https://webapi.sporttery.cn/gateway/jc/basketball/getMatchListV1.qry"
+    "?clientCode=3001"
+)
+
+EUROLEAGUE_LEAGUE_KEYWORDS: tuple[str, ...] = (
+    "欧篮联",
+    "欧冠",
+    "欧冠男篮",
+    "欧洲篮球",
+    "EUROLEAGUE",
+    "EURO LEAGUE",
 )
 
 DEFAULT_HEADERS: dict[str, str] = {
@@ -77,15 +91,28 @@ for _canon, _zh in NBA_TEAM_ZH_MAP.items():
     SPORTTERY_ZH_TO_CANON[_zh] = _canon
 
 
-# Simple in-memory low-frequency TTL cache (default 10 minutes)
+# Simple in-memory low-frequency TTL cache keyed by league (default 10 minutes)
 _CACHE: dict[str, Any] = {"ts": 0.0, "result": None}
+_CACHE_BY_LEAGUE: dict[str, dict[str, Any]] = {}
 
 
-def map_sporttery_team_to_canon(raw_name: str) -> str:
-    """Map Sporttery Chinese team abbreviation/full name to canonical English NBA team name."""
+def _detect_sporttery_league(league_name: str) -> str:
+    s = str(league_name or "").strip()
+    su = s.upper()
+    if any(k in s or k in su for k in EUROLEAGUE_LEAGUE_KEYWORDS):
+        return "EUROLEAGUE"
+    if not s or "NBA" in su or "美职篮" in s:
+        return "NBA"
+    return "OTHER"
+
+
+def map_sporttery_team_to_canon(raw_name: str, *, league: str = "NBA") -> str:
+    """Map Sporttery Chinese team abbreviation/full name to canonical English team name."""
     s = str(raw_name or "").strip()
     if not s:
         return ""
+    if str(league).upper() == "EUROLEAGUE":
+        return normalize_euroleague_team(s)
     if s in SPORTTERY_ZH_TO_CANON:
         return SPORTTERY_ZH_TO_CANON[s]
     for zh_short, canon in SPORTTERY_ZH_TO_CANON.items():
@@ -133,30 +160,41 @@ def _infer_sell_end_bj(m: dict[str, Any]) -> str:
     return ""
 
 
-def parse_sporttery_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
+def parse_sporttery_payload(
+    payload: dict[str, Any],
+    *,
+    league: str = "NBA",
+) -> list[dict[str, Any]]:
     """
     Parse official Sporttery getMatchListV1 JSON payload into standardized target-book records.
-    Extracts NBA Moneyline (mnl: 胜负), Spread (hdc: 让分胜负), and Totals (hilo: 大小分),
+    Extracts Moneyline (mnl: 胜负), Spread (hdc: 让分胜负), and Totals (hilo: 大小分),
     along with per-market single_allowed (单固) flags and stop-sell cutoff time.
+
+    Args:
+        league: "NBA" (default, backward-compatible), "EUROLEAGUE", or "ALL".
 
     Convention note:
     - Sporttery displays Away @ Home (客队在前、主队在后).
     - hdc.goalLine is ALWAYS from the Home team perspective (e.g., -4.5 means Home gives 4.5 pts).
     """
+    target_league = str(league or "NBA").upper()
     val = payload.get("value") or {}
     groups = val.get("matchInfoList") or []
     records: list[dict[str, Any]] = []
 
     for grp in groups:
         for m in grp.get("subMatchList") or []:
-            league_abb = str(m.get("leagueAbbName") or m.get("leagueAllName") or "").upper()
-            if league_abb and "NBA" not in league_abb and "美职篮" not in league_abb:
+            league_raw = str(m.get("leagueAbbName") or m.get("leagueAllName") or "")
+            detected = _detect_sporttery_league(league_raw)
+            if target_league != "ALL" and detected != target_league:
+                continue
+            if target_league == "ALL" and detected == "OTHER":
                 continue
 
             home_raw = str(m.get("homeTeamAbbName") or m.get("homeTeamAllName") or "")
             away_raw = str(m.get("awayTeamAbbName") or m.get("awayTeamAllName") or "")
-            home_canon = map_sporttery_team_to_canon(home_raw)
-            away_canon = map_sporttery_team_to_canon(away_raw)
+            home_canon = map_sporttery_team_to_canon(home_raw, league=detected)
+            away_canon = map_sporttery_team_to_canon(away_raw, league=detected)
 
             # Parse poolList single-game flags if present
             pool_single_map: dict[str, bool] = {}
@@ -187,6 +225,7 @@ def parse_sporttery_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
             records.append(
                 {
+                    "league": detected,
                     "sporttery_match_num": str(m.get("matchNumStr") or m.get("matchId") or ""),
                     "match_date_bj": f"{m.get('matchDate', '')} {m.get('matchTime', '')}".strip(),
                     "sell_end_bj": _infer_sell_end_bj(m),
@@ -218,6 +257,7 @@ def build_manual_sporttery_match(
     away_team: str,
     home_team: str,
     sale_date_bj: str,
+    league: str = "NBA",
     sporttery_match_num: str = "MANUAL",
     ml_home: float | None = None,
     ml_away: float | None = None,
@@ -233,15 +273,17 @@ def build_manual_sporttery_match(
     sell_end_bj: str = "",
 ) -> dict[str, Any]:
     """
-    Construct a canonical Sporttery NBA match record from manual UI/CLI input
+    Construct a canonical Sporttery match record (NBA or EUROLEAGUE) from manual UI/CLI input
     (fallback when Sporttery gateway returns HTTP 567 / SSL block).
 
     Explicit convention: away_team first (客队), home_team second (主队),
     hdc_line_home is Home perspective (negative = Home favored).
     """
-    home_canon = map_sporttery_team_to_canon(home_team)
-    away_canon = map_sporttery_team_to_canon(away_team)
+    lg = str(league or "NBA").upper()
+    home_canon = map_sporttery_team_to_canon(home_team, league=lg)
+    away_canon = map_sporttery_team_to_canon(away_team, league=lg)
     return {
+        "league": lg,
         "sporttery_match_num": sporttery_match_num,
         "match_date_bj": sale_date_bj,
         "sell_end_bj": sell_end_bj or f"{sale_date_bj[:10]} 22:00",
@@ -304,31 +346,36 @@ def evaluate_sporttery_signal(
     }
 
 
-def fetch_sporttery_nba_matches(
+def fetch_sporttery_matches(
     *,
+    league: str = "NBA",
     cache_ttl_seconds: int = 600,
     timeout: int = 12,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     """
-    Low-frequency polite fetch of official Sporttery NBA matches.
-    Uses a 10-minute in-memory TTL cache to avoid hitting the public endpoint frequently.
+    Low-frequency polite fetch of official Sporttery basketball matches for NBA / EUROLEAGUE / ALL.
+    Uses a 10-minute per-league in-memory TTL cache.
     Never attempts to bypass HTTP 567 / HTML verification challenges.
     """
+    lg = str(league or "NBA").upper()
     now = time.time()
+    cached = _CACHE_BY_LEAGUE.get(lg)
     if (
         not force_refresh
-        and _CACHE["result"] is not None
-        and (now - float(_CACHE["ts"])) < max(60, int(cache_ttl_seconds))
+        and cached is not None
+        and cached.get("result") is not None
+        and (now - float(cached.get("ts", 0.0))) < max(60, int(cache_ttl_seconds))
     ):
-        return _CACHE["result"]
+        return cached["result"]
 
     fetched_bj = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+    url = SPORTTERY_NBA_URL if lg == "NBA" else SPORTTERY_ALL_BASKETBALL_URL
     sess = requests.Session()
     sess.trust_env = False  # direct connection to CN public endpoint
 
     try:
-        resp = sess.get(SPORTTERY_NBA_URL, headers=DEFAULT_HEADERS, timeout=timeout)
+        resp = sess.get(url, headers=DEFAULT_HEADERS, timeout=timeout)
     except requests.RequestException as exc:
         res = {
             "status": "NETWORK_ERROR",
@@ -336,7 +383,7 @@ def fetch_sporttery_nba_matches(
             "fetched_bj": fetched_bj,
             "matches": [],
         }
-        _CACHE.update({"ts": now, "result": res})
+        _CACHE_BY_LEAGUE[lg] = {"ts": now, "result": res}
         return res
 
     ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -345,12 +392,12 @@ def fetch_sporttery_nba_matches(
             "status": "BLOCKED_VERIFICATION",
             "message": (
                 f"体彩网接口当前返回 HTTP {resp.status_code} 网页人机校验（按规范不绕过）。"
-                "可在下方直接输入你在体彩官网/App 看到的竞彩赔率，系统立即用 Pinnacle 去水胜率帮你算 EV 与避坑！"
+                "可在下方直接输入你在体彩官网/App 看到的竞彩赔率或使用免费官方赛程兜底。"
             ),
             "fetched_bj": fetched_bj,
             "matches": [],
         }
-        _CACHE.update({"ts": now, "result": res})
+        _CACHE_BY_LEAGUE[lg] = {"ts": now, "result": res}
         return res
 
     if resp.status_code != 200:
@@ -360,7 +407,7 @@ def fetch_sporttery_nba_matches(
             "fetched_bj": fetched_bj,
             "matches": [],
         }
-        _CACHE.update({"ts": now, "result": res})
+        _CACHE_BY_LEAGUE[lg] = {"ts": now, "result": res}
         return res
 
     try:
@@ -372,15 +419,52 @@ def fetch_sporttery_nba_matches(
             "fetched_bj": fetched_bj,
             "matches": [],
         }
-        _CACHE.update({"ts": now, "result": res})
+        _CACHE_BY_LEAGUE[lg] = {"ts": now, "result": res}
         return res
 
-    matches = parse_sporttery_payload(payload)
+    matches = parse_sporttery_payload(payload, league=lg)
+    lg_zh = "欧篮联" if lg == "EUROLEAGUE" else ("NBA" if lg == "NBA" else "篮球")
     res = {
         "status": "OK",
-        "message": f"已获取 {len(matches)} 场竞彩官方在售 NBA 赛事（低频缓存 10 分钟）",
+        "message": f"已获取 {len(matches)} 场竞彩官方在售 {lg_zh} 赛事（低频缓存 10 分钟）",
         "fetched_bj": fetched_bj,
         "matches": matches,
     }
-    _CACHE.update({"ts": now, "result": res})
+    _CACHE_BY_LEAGUE[lg] = {"ts": now, "result": res}
+    if lg == "NBA":
+        _CACHE.update({"ts": now, "result": res})
     return res
+
+
+def fetch_sporttery_euroleague_matches(
+    *,
+    cache_ttl_seconds: int = 600,
+    timeout: int = 12,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Convenience wrapper for fetching Sporttery EuroLeague matches."""
+    return fetch_sporttery_matches(
+        league="EUROLEAGUE",
+        cache_ttl_seconds=cache_ttl_seconds,
+        timeout=timeout,
+        force_refresh=force_refresh,
+    )
+
+
+def fetch_sporttery_nba_matches(
+    *,
+    cache_ttl_seconds: int = 600,
+    timeout: int = 12,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """
+    Low-frequency polite fetch of official Sporttery NBA matches.
+    Uses a 10-minute in-memory TTL cache to avoid hitting the public endpoint frequently.
+    Never attempts to bypass HTTP 567 / HTML verification challenges.
+    """
+    return fetch_sporttery_matches(
+        league="NBA",
+        cache_ttl_seconds=cache_ttl_seconds,
+        timeout=timeout,
+        force_refresh=force_refresh,
+    )

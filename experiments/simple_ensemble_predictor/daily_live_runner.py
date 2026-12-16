@@ -1221,19 +1221,56 @@ def run_daily_live_pipeline(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="NBA Daily 22:00 BJ Live Cross-Predictor & Settlement")
+    parser = argparse.ArgumentParser(description="NBA & EuroLeague Daily 22:00 BJ Live Cross-Predictor & Settlement")
+    parser.add_argument(
+        "--league",
+        choices=["nba", "euroleague", "all"],
+        default="nba",
+        help="Target league: nba (default), euroleague, or all",
+    )
     parser.add_argument("--date", default=None, help="Target Beijing sale date YYYY-MM-DD (default: today BJ)")
     parser.add_argument("--settle-only", action="store_true", help="Only settle pending live predictions")
     parser.add_argument("--no-sporttery", action="store_true", help="Skip live Sporttery network fetch")
     args = parser.parse_args()
 
-    if args.settle_only:
-        res = settle_live_daily_sandbox()
+    from experiments.simple_ensemble_predictor.euroleague_live_runner import (
+        run_euroleague_daily_pipeline,
+        settle_euroleague_daily_sandbox,
+    )
+
+    if args.league == "nba":
+        if args.settle_only:
+            res = settle_live_daily_sandbox()
+        else:
+            res = run_daily_live_pipeline(
+                sale_date_bj=args.date,
+                use_sporttery_network=not args.no_sporttery,
+            )
+    elif args.league == "euroleague":
+        if args.settle_only:
+            res = settle_euroleague_daily_sandbox()
+        else:
+            res = run_euroleague_daily_pipeline(
+                sale_date_bj=args.date,
+                use_sporttery_network=not args.no_sporttery,
+            )
     else:
-        res = run_daily_live_pipeline(
-            sale_date_bj=args.date,
-            use_sporttery_network=not args.no_sporttery,
-        )
+        if args.settle_only:
+            res = {
+                "nba": settle_live_daily_sandbox(),
+                "euroleague": settle_euroleague_daily_sandbox(),
+            }
+        else:
+            res = {
+                "nba": run_daily_live_pipeline(
+                    sale_date_bj=args.date,
+                    use_sporttery_network=not args.no_sporttery,
+                ),
+                "euroleague": run_euroleague_daily_pipeline(
+                    sale_date_bj=args.date,
+                    use_sporttery_network=not args.no_sporttery,
+                ),
+            }
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 

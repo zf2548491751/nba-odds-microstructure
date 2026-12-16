@@ -1537,35 +1537,76 @@ def main() -> None:
 
         ent_dir = ROOT_DIR / "experiments" / "simple_ensemble_predictor" / "outputs"
         sb_db_path = ent_dir / "entertainment_sandbox.db"
-        live_sum_path = ent_dir / "live_daily_summary.json"
         ent_json_path = ent_dir / "entertainment_report.json"
         ent_latest_csv = ent_dir / "match_predictions_latest.csv"
         ent_ledger_csv = ent_dir / "entertainment_ledger.csv"
 
+        # 联赛切换（NBA 与 欧篮联 100% 物理隔离独立展示）
+        ent_league_choice = st.radio(
+            "选择趣味交叉预测联赛",
+            ["🏀 NBA", "🇪🇺 欧篮联 (EuroLeague)"],
+            horizontal=True,
+            key="ent_league_switch",
+        )
+        is_euro = "欧篮联" in ent_league_choice
+        if is_euro:
+            from src.input.euroleague_client import to_chinese_euroleague_team_name
+
+            _ent_team_zh = to_chinese_euroleague_team_name
+            pred_table_name = "euroleague_daily_predictions"
+            led_table_name = "euroleague_daily_ledger"
+            live_sum_path = ent_dir / "euroleague_daily_summary.json"
+            btn_label = "🔄 刷新今日欧篮联 22:00 预测 & 结算昨日赛果"
+            cli_hint = "`& 'E:\\conda_envs\\aedrl\\python.exe' experiments/simple_ensemble_predictor/daily_live_runner.py --league euroleague`"
+        else:
+            _ent_team_zh = to_chinese_team_name
+            pred_table_name = "live_daily_predictions"
+            led_table_name = "live_daily_ledger"
+            live_sum_path = ent_dir / "live_daily_summary.json"
+            btn_label = "🔄 刷新今日 22:00 封盘预测 & 结算昨日赛果"
+            cli_hint = "`& 'E:\\conda_envs\\aedrl\\python.exe' experiments/simple_ensemble_predictor/daily_live_runner.py --league nba`"
+
         # 顶部一键刷新与结算按钮
         btn_col1, btn_col2 = st.columns([2, 3])
         with btn_col1:
-            if st.button("🔄 刷新今日 22:00 封盘预测 & 结算昨日赛果", type="primary", use_container_width=True):
+            if st.button(btn_label, type="primary", use_container_width=True, key="ent_refresh_btn"):
                 with st.spinner("正在执行历史热身、对齐当日 22:00 赛程并结算昨日完赛场次..."):
                     try:
-                        from experiments.simple_ensemble_predictor.daily_live_runner import run_daily_live_pipeline
+                        if is_euro:
+                            from experiments.simple_ensemble_predictor.euroleague_live_runner import (
+                                run_euroleague_daily_pipeline,
+                            )
 
-                        run_res = run_daily_live_pipeline()
+                            run_res = run_euroleague_daily_pipeline()
+                            frozen_cnt = run_res["upsert_stats"].get("skipped_frozen", 0)
+                        else:
+                            from experiments.simple_ensemble_predictor.daily_live_runner import (
+                                run_daily_live_pipeline,
+                            )
+
+                            run_res = run_daily_live_pipeline()
+                            frozen_cnt = run_res["upsert_stats"].get("frozen_skipped", 0)
                         st.success(
                             f"✅ 完成（{run_res['sale_date_bj']}）：当日赛程 {run_res['slate_count']} 场"
                             f"（来源：{run_res['slate_source']}）｜新增 {run_res['upsert_stats']['inserted']} / "
-                            f"更新 {run_res['upsert_stats']['updated']} / 22:00冻结跳过 {run_res['upsert_stats']['frozen_skipped']}｜"
+                            f"更新 {run_res['upsert_stats']['updated']} / 22:00冻结跳过 {frozen_cnt}｜"
                             f"新结算昨日预测 {run_res['newly_settled_predictions']} 场"
                         )
                         st.rerun()
                     except Exception as exc:
                         st.error(f"运行每日实时预测失败：{exc}")
         with btn_col2:
-            st.caption(
-                "📌 22:00 BJ 前重跑可更新最新体彩/盘口与预测；超过 22:00 BJ 自动冻结已生成的封盘前记录，防事后篡改。"
-            )
+            if is_euro:
+                st.caption(
+                    "🇪🇺 欧篮联采用 40 分钟 FIBA 参数（含欧洲高主场优势 + 双赛周体能模型），"
+                    "100% 免费官方公开接口，零 The Odds API 消耗，独立沙盒表存储。"
+                )
+            else:
+                st.caption(
+                    "📌 22:00 BJ 前重跑可更新最新体彩/盘口与预测；超过 22:00 BJ 自动冻结已生成的封盘前记录，防事后篡改。"
+                )
 
-        # 读取沙盒实时表
+        # 读取沙盒实时表（按当前联赛隔离读取）
         live_pred_df = pd.DataFrame()
         live_led_df = pd.DataFrame()
         if sb_db_path.exists():
@@ -1573,14 +1614,14 @@ def main() -> None:
                 c_sb = sqlite3.connect(f"file:{sb_db_path.as_posix()}?mode=ro", uri=True)
                 try:
                     sb_tables = {r[0] for r in c_sb.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-                    if "live_daily_predictions" in sb_tables:
+                    if pred_table_name in sb_tables:
                         live_pred_df = pd.read_sql_query(
-                            "SELECT * FROM live_daily_predictions ORDER BY sale_date_bj DESC, pred_id ASC",
+                            f"SELECT * FROM {pred_table_name} ORDER BY sale_date_bj DESC, pred_id ASC",
                             c_sb,
                         )
-                    if "live_daily_ledger" in sb_tables:
+                    if led_table_name in sb_tables:
                         live_led_df = pd.read_sql_query(
-                            "SELECT * FROM live_daily_ledger ORDER BY sale_date_bj ASC, bet_id ASC",
+                            f"SELECT * FROM {led_table_name} ORDER BY sale_date_bj ASC, bet_id ASC",
                             c_sb,
                         )
                 finally:
@@ -1592,12 +1633,12 @@ def main() -> None:
         # 板块一：今日 22:00 封盘前实时预测（对齐竞彩）
         # ---------------------------------------------------------------------
         st.markdown("---")
-        st.markdown("#### 🎯 板块一：今日 22:00 封盘前实时预测（对齐竞彩）")
+        st.markdown(f"#### 🎯 板块一：今日 22:00 封盘前实时预测（{ent_league_choice}｜对齐竞彩）")
 
         if live_pred_df.empty:
             st.info(
-                "📭 尚未生成每日实时预测。请点击上方 **【🔄 刷新今日 22:00 封盘预测 & 结算昨日赛果】** 按钮，"
-                "或在终端运行：`& 'E:\\conda_envs\\aedrl\\python.exe' experiments/simple_ensemble_predictor/daily_live_runner.py`"
+                f"📭 尚未生成 {ent_league_choice} 每日实时预测。请点击上方 **【{btn_label}】** 按钮，"
+                f"或在终端运行：{cli_hint}"
             )
         else:
             latest_sale_date = str(live_pred_df["sale_date_bj"].iloc[0])
@@ -1611,8 +1652,8 @@ def main() -> None:
 
             live_rows = []
             for r in today_preds.itertuples(index=False):
-                a_zh = to_chinese_team_name(str(r.away_team))
-                h_zh = to_chinese_team_name(str(r.home_team))
+                a_zh = _ent_team_zh(str(r.away_team))
+                h_zh = _ent_team_zh(str(r.home_team))
                 single_tag = "🟢 可单固" if int(r.single_allowed) == 1 else "🔗 仅串关/参考"
                 if int(r.frozen_pre_2200) == 1:
                     time_tag = f"🔒 22:00前冻结 ({str(r.predicted_at_bj)[11:16]})"
@@ -1640,8 +1681,8 @@ def main() -> None:
             # 大白话归因卡片
             st.markdown("##### 💬 今日大白话归因卡片")
             for r in today_preds.itertuples(index=False):
-                a_zh = to_chinese_team_name(str(r.away_team))
-                h_zh = to_chinese_team_name(str(r.home_team))
+                a_zh = _ent_team_zh(str(r.away_team))
+                h_zh = _ent_team_zh(str(r.home_team))
                 badge = "🟢 3/3全票" if int(r.consensus_h2h) == 3 else "🟡 2/1分歧"
                 st.markdown(f"- **{a_zh} @ {h_zh}**（{badge}）：{r.summary_zh}")
 
@@ -1651,7 +1692,7 @@ def main() -> None:
                 led_disp = pd.DataFrame(
                     {
                         "策略": today_leds["strategy"].map({"CONSENSUS_3OF3": "⭐ 策略1: 3/3全票精选", "MODEL_D_MAIN": "📌 策略2: 模型D主推"}),
-                        "对阵 (客 @ 主)": today_leds.apply(lambda x: f"{to_chinese_team_name(x['away_team'])} @ {to_chinese_team_name(x['home_team'])}", axis=1),
+                        "对阵 (客 @ 主)": today_leds.apply(lambda x: f"{_ent_team_zh(x['away_team'])} @ {_ent_team_zh(x['home_team'])}", axis=1),
                         "玩法": today_leds["market_type"].map({"h2h": "独赢", "spreads": "让分", "totals": "大小分"}),
                         "方向": today_leds["side"],
                         "盘口线": today_leds["line_value"].apply(lambda v: f"{v:+.1f}" if pd.notna(v) else "—"),
@@ -1769,7 +1810,7 @@ def main() -> None:
                     pd.DataFrame(
                         {
                             "销售日(北京)": settled_preds["sale_date_bj"],
-                            "对阵 (客 @ 主)": settled_preds.apply(lambda x: f"{to_chinese_team_name(x['away_team'])} @ {to_chinese_team_name(x['home_team'])}", axis=1),
+                            "对阵 (客 @ 主)": settled_preds.apply(lambda x: f"{_ent_team_zh(x['away_team'])} @ {_ent_team_zh(x['home_team'])}", axis=1),
                             "终场比分": settled_preds.apply(lambda x: f"{int(x['away_score'])}-{int(x['home_score'])}", axis=1),
                             "22:00前预测": settled_preds["is_pre_2200_bj"].map({1: "✅ 是", 0: "⚠️ 否"}),
                             "独赢D主胜率": (settled_preds["p_h2h_D"] * 100).round(1).astype(str) + "%",

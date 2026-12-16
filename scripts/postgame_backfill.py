@@ -166,6 +166,15 @@ def run_postgame_backfill(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, in
     except Exception as exc:
         logger.warning("Isolated entertainment live sandbox settlement skipped: %s", exc)
 
+    euroleague_sandbox_settled = 0
+    try:
+        from experiments.simple_ensemble_predictor.euroleague_live_runner import settle_euroleague_daily_sandbox
+
+        eu_res = settle_euroleague_daily_sandbox(force_refresh_current=True)
+        euroleague_sandbox_settled = int(eu_res.get("newly_settled_predictions", 0))
+    except Exception as exc:
+        logger.warning("Isolated EuroLeague live sandbox settlement skipped: %s", exc)
+
     summary = {
         "scores_backfilled": scores_updated,
         "bets_settled": bets_settled,
@@ -174,6 +183,7 @@ def run_postgame_backfill(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, in
         "st_proxy_settled": st_proxy_settled,
         "sporttery_settled": sporttery_settled,
         "live_sandbox_settled": live_sandbox_settled,
+        "euroleague_sandbox_settled": euroleague_sandbox_settled,
     }
     logger.info("Post-game backfill complete: %s", summary)
     return summary
