@@ -138,6 +138,7 @@ def test_daily_digest_strictly_once_per_beijing_day(
 ) -> None:
     cfg = load_settings(ROOT_DIR / "config" / "settings.yaml")
     db_file = tmp_path / "digest_dedup.db"
+    missing_sb = tmp_path / "no_sandbox.db"
     init_db(db_file)
 
     sent_calls: list[tuple[str, str]] = []
@@ -150,47 +151,48 @@ def test_daily_digest_strictly_once_per_beijing_day(
 
     conn = get_connection(db_file)
     try:
-        # Friday 19:07 Beijing Time (2026-12-18 11:07 UTC, weekday=4) -> NOT Saturday, MUST NOT send
-        t_fri = datetime(2026, 12, 18, 11, 7, 0, tzinfo=timezone.utc)
-        assert maybe_send_daily_digest(conn, cfg, now_utc=t_fri) is False
+        # Friday 18:30 Beijing Time (2026-12-18 10:30 UTC, weekday=4) -> too early (< 19:00 BJ), MUST NOT send
+        t_fri_early = datetime(2026, 12, 18, 10, 30, 0, tzinfo=timezone.utc)
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_fri_early, sandbox_db_path=missing_sb) is False
         assert len(sent_calls) == 0
 
-        # Saturday 18:30 Beijing Time (2026-12-19 10:30 UTC, weekday=5) -> too early (< 19:00 BJ), MUST NOT send
-        t_sat_early = datetime(2026, 12, 19, 10, 30, 0, tzinfo=timezone.utc)
-        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sat_early) is False
-        assert len(sent_calls) == 0
+        # Friday 19:07 Beijing Time (2026-12-18 11:07 UTC, weekday=4) -> fires ONCE (no Saturday weekly block)
+        t_fri_1907 = datetime(2026, 12, 18, 11, 7, 0, tzinfo=timezone.utc)
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_fri_1907, sandbox_db_path=missing_sb) is True
+        assert len(sent_calls) == 1
+        assert "NBA" in sent_calls[0][0]
+        assert "【1. 昨日/最近一轮总览" in sent_calls[0][1]
+        assert "【2. 核心模拟盘结算与收益】" in sent_calls[0][1]
+        assert "【3. 趣味交叉预测与赛事赛果】" in sent_calls[0][1]
+        assert "【4. 云端运行体检｜过去 24 小时】" in sent_calls[0][1]
+        assert "【5. 近 7 日周度累计小结" not in sent_calls[0][1]
 
-        # Saturday 19:07 Beijing Time (2026-12-19 11:07 UTC) -> fires ONCE
+        # Friday 19:27 Beijing Time same day -> MUST NOT send again!
+        t_fri_1927 = datetime(2026, 12, 18, 11, 27, 0, tzinfo=timezone.utc)
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_fri_1927, sandbox_db_path=missing_sb) is False
+        assert len(sent_calls) == 1
+
+        # Saturday 19:07 Beijing Time (2026-12-19 11:07 UTC, weekday=5) -> fires ONCE + appends 7d weekly summary
         t_sat_1907 = datetime(2026, 12, 19, 11, 7, 0, tzinfo=timezone.utc)
-        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sat_1907) is True
-        assert len(sent_calls) == 1
-        assert "NBA周报" in sent_calls[0][0]
-        assert "【近7日结算复盘" in sent_calls[0][1]
-        assert "【明日赛程与三色状态" in sent_calls[0][1]
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sat_1907, sandbox_db_path=missing_sb) is True
+        assert len(sent_calls) == 2
+        assert "+周小结" in sent_calls[1][0]
+        assert "【5. 近 7 日周度累计小结" in sent_calls[1][1]
 
-        # Saturday 19:27 Beijing Time (2026-12-19 11:27 UTC) same Saturday -> MUST NOT send again!
+        # Saturday 19:27 Beijing Time same Saturday -> MUST NOT send again!
         t_sat_1927 = datetime(2026, 12, 19, 11, 27, 0, tzinfo=timezone.utc)
-        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sat_1927) is False
-        assert len(sent_calls) == 1
-
-        # Sunday 19:07 Beijing Time (2026-12-20 11:07 UTC, weekday=6) -> NOT Saturday, MUST NOT send
-        t_sun = datetime(2026, 12, 20, 11, 7, 0, tzinfo=timezone.utc)
-        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sun) is False
-        assert len(sent_calls) == 1
-
-        # Next Saturday 19:07 Beijing Time (2026-12-26 11:07 UTC) -> fires once for new week
-        t_next_sat = datetime(2026, 12, 26, 11, 7, 0, tzinfo=timezone.utc)
-        assert maybe_send_daily_digest(conn, cfg, now_utc=t_next_sat) is True
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sat_1927, sandbox_db_path=missing_sb) is False
         assert len(sent_calls) == 2
 
-        # Week 3 Saturday with heavily delayed GitHub Actions cron (2027-01-02 22:15 BJ = 14:15 UTC) -> MUST STILL fire once
-        t_sat_delayed = datetime(2027, 1, 2, 14, 15, 0, tzinfo=timezone.utc)
-        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sat_delayed) is True
+        # Sunday delayed cron (2026-12-20 22:15 BJ = 14:15 UTC, weekday=6) -> MUST STILL fire once (no weekly block)
+        t_sun_delayed = datetime(2026, 12, 20, 14, 15, 0, tzinfo=timezone.utc)
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sun_delayed, sandbox_db_path=missing_sb) is True
         assert len(sent_calls) == 3
+        assert "【5. 近 7 日周度累计小结" not in sent_calls[2][1]
 
-        # Week 3 Saturday later batch (23:30 BJ = 15:30 UTC) -> MUST NOT send again on same Saturday
-        t_sat_delayed_dup = datetime(2027, 1, 2, 15, 30, 0, tzinfo=timezone.utc)
-        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sat_delayed_dup) is False
+        # Sunday later batch (23:30 BJ = 15:30 UTC) -> MUST NOT send again on same day
+        t_sun_dup = datetime(2026, 12, 20, 15, 30, 0, tzinfo=timezone.utc)
+        assert maybe_send_daily_digest(conn, cfg, now_utc=t_sun_dup, sandbox_db_path=missing_sb) is False
         assert len(sent_calls) == 3
     finally:
         conn.close()
@@ -300,25 +302,29 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
     """
     cfg = load_settings(ROOT_DIR / "config" / "settings.yaml")
     db_file = tmp_path / "health_check.db"
+    missing_sb = tmp_path / "no_sandbox.db"
     init_db(db_file)
-    now_utc = datetime(2026, 12, 19, 11, 7, 0, tzinfo=timezone.utc)  # Saturday 19:07 Beijing Time
+    # Friday 19:07 Beijing Time (non-Saturday so health section is the final block)
+    now_utc = datetime(2026, 12, 18, 11, 7, 0, tzinfo=timezone.utc)
 
     conn = get_connection(db_file)
     try:
-        # Case 1: Empty DB (0 snapshots in 7d) -> MUST trigger 🔴 alert at top and in health section
-        title_empty, body_empty = build_daily_digest(conn, cfg, now_utc=now_utc)
+        # Case 1: Empty DB (0 snapshots in 24h) -> MUST trigger 🔴 alert at top and in health section
+        title_empty, body_empty = build_daily_digest(
+            conn, cfg, now_utc=now_utc, sandbox_db_path=missing_sb
+        )
         assert "🔴" in title_empty
-        assert "【☁️ 云端抓取体检｜过去 7 天】" in body_empty
-        assert "7天新增快照为0" in body_empty
+        assert "【4. 云端运行体检｜过去 24 小时】" in body_empty
+        assert "24h新增快照为0" in body_empty
 
-        # Case 2: Healthy 7d runs + 1 finished match backfilled + 1 tomorrow upcoming match
+        # Case 2: Healthy 24h runs + 1 finished match backfilled + 1 tomorrow upcoming match
         upsert_match(
             conn,
             {
                 "match_id": "m_finished",
                 "league": "basketball_nba",
                 "season": "2026-27",
-                "tipoff_utc": "2026-12-19T02:00:00Z",  # 2026-12-19 10:00 BJ (Saturday morning, finished)
+                "tipoff_utc": "2026-12-18T02:00:00Z",  # 2026-12-18 10:00 BJ (Friday morning, finished)
                 "home_team": "Boston Celtics",
                 "away_team": "Miami Heat",
                 "home_score": 112,
@@ -332,19 +338,19 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
                 "match_id": "m_tomorrow",
                 "league": "basketball_nba",
                 "season": "2026-27",
-                "tipoff_utc": "2026-12-20T03:00:00Z",  # 2026-12-20 11:00 BJ (Sunday morning, upcoming)
+                "tipoff_utc": "2026-12-19T03:00:00Z",  # 2026-12-19 11:00 BJ (Saturday morning, upcoming)
                 "home_team": "Los Angeles Lakers",
                 "away_team": "Golden State Warriors",
             },
         )
-        cap_7d = "2026-12-19T00:47:00Z"  # 12-19 08:47 BJ
+        cap_24h = "2026-12-18T00:47:00Z"  # 12-18 08:47 BJ
         insert_odds_snapshots(
             conn,
             [
                 {
                     "match_id": "m_tomorrow",
-                    "captured_utc": cap_7d,
-                    "last_seen_utc": cap_7d,
+                    "captured_utc": cap_24h,
+                    "last_seen_utc": cap_24h,
                     "mins_to_tipoff": 1573.0,
                     "bookmaker": "pinnacle",
                     "book_tier": "sharp",
@@ -356,8 +362,8 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
                 },
                 {
                     "match_id": "m_tomorrow",
-                    "captured_utc": cap_7d,
-                    "last_seen_utc": cap_7d,
+                    "captured_utc": cap_24h,
+                    "last_seen_utc": cap_24h,
                     "mins_to_tipoff": 1573.0,
                     "bookmaker": "bet365",
                     "book_tier": "soft",
@@ -371,7 +377,7 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
         )
         record_collector_run(
             conn,
-            run_utc=cap_7d,
+            run_utc=cap_24h,
             events_found=6,
             matches_with_odds=1,
             new_snapshots=2,
@@ -381,22 +387,24 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
         set_kv_state(conn, "last_backfill_status", "OK")
         conn.commit()
 
-        h_ok = compute_collector_health_24h(conn, cfg, now_utc=now_utc, window_hours=168)
+        h_ok = compute_collector_health_24h(conn, cfg, now_utc=now_utc, window_hours=24)
         assert h_ok["ok_runs_24h"] == 1
         assert h_ok["matches_24h"] == 1
         assert h_ok["pin_matches_24h"] == 1
         assert h_ok["avg_books_24h"] == pytest.approx(2.0)
         assert h_ok["new_snaps_24h"] == 2
-        assert h_ok["latest_bj_hm"] == "12-19 08:47"
+        assert h_ok["latest_bj_hm"] == "12-18 08:47"
         assert h_ok["yest_backfilled"] == 1 and h_ok["yest_total"] == 1
         assert h_ok["anomalies"] == []
 
-        title_ok, body_ok = build_daily_digest(conn, cfg, now_utc=now_utc)
-        assert "📊 NBA周报" in title_ok
+        title_ok, body_ok = build_daily_digest(
+            conn, cfg, now_utc=now_utc, sandbox_db_path=missing_sb
+        )
+        assert "📊 NBA每日复盘" in title_ok
         assert "🔴" not in title_ok
-        assert "🟢 过去7天运行正常" in body_ok
+        assert "🟢 过去24小时运行正常" in body_ok
         # Strictly 4 content lines under the health header
-        health_part = body_ok.split("【☁️ 云端抓取体检｜过去 7 天】\n", 1)[1]
+        health_part = body_ok.split("【4. 云端运行体检｜过去 24 小时】\n", 1)[1]
         assert len(health_part.splitlines()) == 4
 
         # Case 3: Inject ERROR run + low credits (<=50) + match missing Pinnacle -> 🔴 in top & health section
@@ -406,7 +414,7 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
                 "match_id": "m_no_pin",
                 "league": "basketball_nba",
                 "season": "2026-27",
-                "tipoff_utc": "2026-12-20T04:00:00Z",
+                "tipoff_utc": "2026-12-19T04:00:00Z",
                 "home_team": "Denver Nuggets",
                 "away_team": "Phoenix Suns",
             },
@@ -416,8 +424,8 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
             [
                 {
                     "match_id": "m_no_pin",
-                    "captured_utc": "2026-12-19T00:55:00Z",
-                    "last_seen_utc": "2026-12-19T00:55:00Z",
+                    "captured_utc": "2026-12-18T00:55:00Z",
+                    "last_seen_utc": "2026-12-18T00:55:00Z",
                     "mins_to_tipoff": 1625.0,
                     "bookmaker": "bet365",
                     "book_tier": "soft",
@@ -431,7 +439,7 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
         )
         record_collector_run(
             conn,
-            run_utc="2026-12-19T01:00:00Z",
+            run_utc="2026-12-18T01:00:00Z",
             events_found=0,
             matches_with_odds=0,
             new_snapshots=0,
@@ -441,12 +449,182 @@ def test_collector_health_aggregation_and_anomaly_red_alert(tmp_path: Path) -> N
         )
         conn.commit()
 
-        title_bad, body_bad = build_daily_digest(conn, cfg, now_utc=now_utc)
-        assert "🔴 NBA周报预警" in title_bad
+        title_bad, body_bad = build_daily_digest(
+            conn, cfg, now_utc=now_utc, sandbox_db_path=missing_sb
+        )
+        assert "🔴 NBA复盘预警" in title_bad
         assert "🔴【云端抓取异常】" in body_bad
         assert "采集报错1次" in body_bad
         assert "Pinnacle缺失1场" in body_bad
         assert "API余量仅45/500" in body_bad
-        assert "🔴 剩余额度与预警" in body_bad
+        assert "🔴 额度与预警" in body_bad
+    finally:
+        conn.close()
+
+
+def test_panoramic_digest_multi_account_and_sandbox_graceful_degradation(tmp_path: Path) -> None:
+    """
+    Verify:
+    1. Independent aggregation of paper_ledger+CLV, shadow_daily_ledger, shadow_st_proxy_ledger (>5 truncation),
+       shadow_sporttery_ledger, and read-only entertainment_sandbox.db (live_daily_predictions/live_daily_ledger).
+    2. Missing sandbox DB degrades gracefully without raising.
+    3. Strictly read-only: build_daily_digest never writes to paper_ledger, clv_settlements, or daily_digest_sent_date.
+    """
+    import sqlite3
+    from experiments.simple_ensemble_predictor.daily_live_runner import init_live_daily_tables
+
+    cfg = load_settings(ROOT_DIR / "config" / "settings.yaml")
+    db_file = tmp_path / "panoramic.db"
+    sb_file = tmp_path / "entertainment_sandbox.db"
+    init_db(db_file)
+    now_utc = datetime(2026, 12, 19, 11, 7, 0, tzinfo=timezone.utc)  # Saturday 19:07 BJ
+
+    conn = get_connection(db_file)
+    try:
+        # Seed 1 finished match + main paper_ledger + clv_settlements
+        upsert_match(
+            conn,
+            {
+                "match_id": "m_main_1",
+                "league": "basketball_nba",
+                "season": "2026-27",
+                "tipoff_utc": "2026-12-19T02:00:00Z",  # 2026-12-19 10:00 BJ
+                "home_team": "Boston Celtics",
+                "away_team": "Los Angeles Lakers",
+                "home_score": 115,
+                "away_score": 105,
+                "home_win": 1,
+            },
+        )
+        conn.execute(
+            """
+            INSERT INTO paper_ledger (
+                match_id, placed_utc, channel_mode, target_book, market_type, side,
+                p_model, odds_alert, odds_executed, ev_alert, stake_pct, stake_amt, status, pnl_amt
+            ) VALUES (
+                'm_main_1', '2026-12-19T01:30:00Z', 'low_vig_ev', 'bet365', 'h2h', 'home',
+                0.56, 1.95, 1.95, 0.092, 0.015, 150.0, 'WON', 142.5
+            )
+            """
+        )
+        bet_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            """
+            INSERT INTO clv_settlements (
+                bet_id, close_utc, sharp_close_h, sharp_close_a, p_close_devig, clv_pct, clv_logit, slippage_bps
+            ) VALUES (?, '2026-12-19T01:58:00Z', 1.80, 2.10, 0.54, 0.053, 0.21, 0.0)
+            """,
+            (bet_id,),
+        )
+
+        # Seed 6 settled Account #2 spreads/totals rows to verify max 5 detail lines + truncation notice
+        from src.output.shadow_ledger import ensure_shadow_tables, get_kv_state
+        ensure_shadow_tables(conn)
+        for i in range(6):
+            conn.execute(
+                """
+                INSERT INTO shadow_st_proxy_ledger (
+                    match_id, market_type, tipoff_utc, recorded_utc, entry_captured_utc,
+                    mins_to_tipoff, home_team, away_team, pin_main_line, soft_main_line,
+                    side, target_book, p_proxy, sigma_used, odds_recorded, ev_recorded,
+                    stake_amt, kelly_stake_pct, kelly_stake_amt, status, pnl_amt, kelly_pnl_amt
+                ) VALUES (
+                    ?, 'totals', '2026-12-19T02:00:00Z', '2026-12-19T01:45:00Z', '2026-12-19T01:45:00Z',
+                    15.0, 'Boston Celtics', 'Miami Heat', 225.5, 224.5,
+                    'over', 'bet365', 0.54, 17.85, 1.92, 0.0368,
+                    100.0, 0.01, 100.0, 'WON', 92.0, 92.0
+                )
+                """,
+                (f"m_st_{i}",),
+            )
+
+        # Seed 1 settled Sporttery ticket (sale_date_bj = 2026-12-18 for 2026-12-19 morning game)
+        conn.execute(
+            """
+            INSERT INTO shadow_sporttery_ledger (
+                ticket_id, sale_date_bj, ticket_type, recorded_utc, sell_end_bj,
+                legs_json, combined_odds, combined_prob, ticket_ev, stake_amt, status, pnl_amt
+            ) VALUES (
+                'sp_1', '2026-12-18', 'SINGLE', '2026-12-18T13:42:00Z', '2026-12-18 22:00',
+                '[]', 1.85, 0.56, 0.036, 100.0, 'WON', 85.0
+            )
+            """
+        )
+        conn.commit()
+
+        # Seed isolated entertainment_sandbox.db (1 settled + 1 upcoming)
+        sconn = init_live_daily_tables(sb_file)
+        try:
+            sconn.execute(
+                """
+                INSERT INTO live_daily_predictions (
+                    sale_date_bj, match_key, tipoff_utc, home_team, away_team, odds_source,
+                    predicted_at_bj, p_h2h_D, consensus_h2h, status, home_score, away_score
+                ) VALUES (
+                    '2026-12-18', 'k_1', '2026-12-19T02:00:00Z', 'Boston Celtics', 'Los Angeles Lakers', 'sporttery',
+                    '2026-12-18 21:50:00', 0.65, 3, 'SETTLED', 115, 105
+                )
+                """
+            )
+            sconn.execute(
+                """
+                INSERT INTO live_daily_predictions (
+                    sale_date_bj, match_key, tipoff_utc, home_team, away_team, odds_source,
+                    predicted_at_bj, p_h2h_D, consensus_h2h, status
+                ) VALUES (
+                    '2026-12-19', 'k_2', '2026-12-20T03:00:00Z', 'Denver Nuggets', 'Phoenix Suns', 'sporttery',
+                    '2026-12-19 18:30:00', 0.35, 3, 'PENDING'
+                )
+                """
+            )
+            sconn.execute(
+                """
+                INSERT INTO live_daily_ledger (
+                    sale_date_bj, match_key, tipoff_utc, home_team, away_team, strategy,
+                    market_type, side, odds, consensus_count, model_d_prob, stake_amt,
+                    status, pnl_amt, recorded_at_bj
+                ) VALUES (
+                    '2026-12-18', 'k_1', '2026-12-19T02:00:00Z', 'Boston Celtics', 'Los Angeles Lakers', 'MODEL_D_MAIN',
+                    'h2h', 'home', 1.80, 3, 0.65, 100.0, 'WON', 80.0, '2026-12-18 21:50:00'
+                )
+                """
+            )
+            sconn.execute(
+                """
+                INSERT INTO live_daily_ledger (
+                    sale_date_bj, match_key, tipoff_utc, home_team, away_team, strategy,
+                    market_type, side, odds, consensus_count, model_d_prob, stake_amt,
+                    status, pnl_amt, recorded_at_bj
+                ) VALUES (
+                    '2026-12-19', 'k_2', '2026-12-20T03:00:00Z', 'Denver Nuggets', 'Phoenix Suns', 'MODEL_D_MAIN',
+                    'h2h', 'away', 2.10, 3, 0.65, 100.0, 'PENDING', 0.0, '2026-12-19 18:30:00'
+                )
+                """
+            )
+            sconn.commit()
+        finally:
+            sconn.close()
+
+        title, body = build_daily_digest(conn, cfg, now_utc=now_utc, sandbox_db_path=sb_file)
+        assert "+周小结" in title
+        assert "【1. 昨日/最近一轮总览 (2026-12-19)】完赛 1 场" in body
+        assert "主账本：+142元" in body or "主账本：+143元" in body
+        assert "均CLV +5.30%" in body
+        assert "其余 1 条见看板" in body  # 6 settled S/T bets -> 5 expanded + 1 truncated
+        assert "竞彩模拟盘：今日 1单(1胜0负 +85元)" in body
+        assert "洛杉矶湖人@波士顿凯尔特人｜主胜(3/3)｜105-115｜✅｜+80元" in body
+        assert "菲尼克斯太阳@丹佛掘金｜预测客胜(3/3)｜模拟 100元" in body
+        assert "【5. 近 7 日周度累计小结" in body
+
+        # Read-only invariant: daily_digest_sent_date untouched, paper_ledger count unchanged
+        assert get_kv_state(conn, "daily_digest_sent_date", "") == ""
+        assert conn.execute("SELECT COUNT(*) FROM paper_ledger").fetchone()[0] == 1
+
+        # Missing sandbox DB degrades gracefully without raising
+        _, body_no_sb = build_daily_digest(
+            conn, cfg, now_utc=now_utc, sandbox_db_path=tmp_path / "does_not_exist.db"
+        )
+        assert "暂无已结算趣味交叉记录" in body_no_sb
+        assert "待 22:00 封盘前生成" in body_no_sb
     finally:
         conn.close()

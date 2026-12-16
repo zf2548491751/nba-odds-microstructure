@@ -5,7 +5,7 @@ on:
     # NBA active hours: UTC 21:00-23:47 and 00:07-04:47 (24 runs/day)
     - cron: "7,27,47 21-23 * * *"
     - cron: "7,27,47 0-4 * * *"
-    # Post-game settlement & Sat 19:07 BJ weekly digest (UTC 11:07) + patrol (UTC 17:15) (2 runs/day)
+    # Post-game settlement & Daily 19:07 BJ panoramic digest (+ Sat 7d summary) (UTC 11:07) + patrol (UTC 17:15) (2 runs/day)
     - cron: "7 11 * * *"
     - cron: "15 17 * * *"
   workflow_dispatch:

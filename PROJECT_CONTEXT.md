@@ -149,6 +149,7 @@
 
 | 日期 | 版本 / Commit | 变更摘要 | 测试状态 |
 |---|---|---|---|
+| 2026-12-16 | `v2.11-daily-panoramic-digest` | 升级 `src/output/daily_digest.py` 与 `config/settings.yaml` 为【每日 19:00 BJ 全景复盘简报】（复用每日 11:07 UTC 赛后结算批次、`daily_digest_sent_date` 按北京自然日严格去重、周六底部追加近 7 日周度累计小结）：只读整合主账本/CLV、三色影子盘、让分大小分二号模拟盘（最多展开 5 条明细）、竞彩模拟盘、独立沙盒趣味交叉预测与赛果（`mode=ro` 缺失容错）及 4 行精简云端运行体检，新增 PushPlus/Bark 文本长度防截断保护，不改动任何临场秒推与风控安全锁 | 61/61 PASSED |
 | 2026-12-15 | `v2.10-daily-live-ensemble` | 升级趣味交叉预测支持【每日 22:00 BJ 封盘前实时预测 + 次日自动结算与累积复盘】：新增 `daily_live_runner.py`（零泄露合并历史与本地已完赛比分热身、体彩盘口对齐与断连降级、22:00 BJ 冻结锁、独立沙盒实时表 `live_daily_predictions`/`live_daily_ledger`、`postgame_backfill.py` 异常隔离结算钩子），升级看板【🏀 趣味交叉预测】双板块 + 957 场历史基准折叠，并调整页签顺序将模拟预测置前、风控铁锁与回测体检置后 | 60/60 PASSED |
 | 2026-12-15 | `v2.9-entertainment-ensemble` | 升级物理隔离【NBA 趣味多模型交叉预测与娱乐模拟盘】：`models_abc.py` 新增 4天3战/≥3连客疲惫、主客场拆分净胜分与 EWM 节奏、SOS 毕达哥拉斯+球队波动率；新增 `entertainment_pipeline.py`（A/B/C/D 同场交叉对比、大白话中文归因、独立沙盒表 `shadow_entertainment_ensemble_ledger` 策略1/策略2、免费 ESPN 结算及 Markdown/CSV 复盘）；在 `dashboard_app.py` 新增静默第 8 页签【🏀 趣味交叉预测】（零微信推送、零额外付费 API） | 57/57 PASSED |
 | 2026-12-15 | `v2.8-sporttery-shadow` | 新增物理隔离【竞彩篮球 22:00 模拟盘】：补齐 `sporttery_client.py` 大小分(`hilo`)/单固标记/停售时间与手动兜底；新增 `shadow_sporttery_ledger`（独立 10,000 本金、2 元向下取整、5.5 分大移线代理折算、`>15%` 伤停复核标、真单固/2串1/照妖镜对照组 + 防假 CLV 守卫）、本地 `run_sporttery_2140.py`（OddsPapi 免费配额≤200/月 + 21:42 专属去重推送）、赛后 CSV 导出及看板第 7 页签 | 53/53 PASSED |

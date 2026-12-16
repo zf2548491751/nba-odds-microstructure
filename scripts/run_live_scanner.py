@@ -392,7 +392,7 @@ def scan_once(
             elif dec["action"] == "MANUAL_REVIEW_DIRTY_EV":
                 logger.warning("Dirty-EV guard triggered for %s: %s", match_id, dec)
 
-        # Mode 2 Daily 09:00 AM Beijing 3-tier digest (strictly once per Beijing day)
+        # Mode 2 Daily 19:00 Beijing panoramic review digest (strictly once per Beijing day; Sat appends 7d summary)
         maybe_send_daily_digest(conn, cfg, now_utc=now_dt)
     finally:
         conn.close()

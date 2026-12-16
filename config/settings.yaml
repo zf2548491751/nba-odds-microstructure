@@ -70,6 +70,7 @@ notifications:
   realtime_green_push: true       # Realtime 4-line push ONLY for 🟢 GREEN within 5..180 min before tipoff
   realtime_min_mtt: 5             # Do not push < 5 min before tipoff
   realtime_max_mtt: 180           # Do not disturb > 3h before tipoff (e.g. overnight early lines)
-  daily_digest_enabled: true      # Weekly Saturday 19:00 Beijing 3-tier 7-day review + tomorrow's slate digest
+  daily_digest_enabled: true      # Daily 19:00 Beijing panoramic review digest (Saturday appends 7-day summary)
   daily_digest_bj_hour: 19        # 19:00 Beijing Time == 11:00 UTC (runs right after 11:07 UTC settlement)
-  daily_digest_bj_weekday: 5      # 0=Mon .. 5=Sat, 6=Sun (every Saturday 19:00 BJ)
+  daily_digest_bj_weekday: null   # null = every day; 0=Mon .. 5=Sat, 6=Sun
+  weekly_summary_bj_weekday: 5    # 5=Sat: append 7-day weekly cumulative summary at bottom on Saturdays
